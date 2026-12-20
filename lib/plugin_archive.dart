@@ -343,6 +343,9 @@ class PluginArchive {
         )) {
       throw const FormatException('permissions 包含不支持的权限');
     }
+    if (hooks.contains('group.message') && !permissions.contains('group.read')) {
+      throw const FormatException('group.message 需要 group.read 权限');
+    }
     if (hooks.contains('chat.reply.before') &&
         !permissions.contains('chat.reply.intercept')) {
       throw const FormatException(

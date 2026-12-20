@@ -31,6 +31,9 @@ class PluginContract {
     'context.prompts',
 
     'chat.read',
+    'group.tools',
+    'group.read',
+    'group.send',
     'chat.reply.intercept',
     'chat.reply.footer',
     'chat.reply.footer.card',
@@ -75,6 +78,7 @@ class PluginContract {
     'tool.after',
     'app.ready',
     'chat.message',
+    'group.message',
     'chat.sent',
     'chat.reply.before',
     'chat.reply.footer',

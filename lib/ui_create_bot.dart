@@ -1,3 +1,4 @@
+import 'ui_group_chat.dart';
 import 'bot_avatar_crop_page.dart';
 import 'android_selection_menu.dart';
 import 'dart:io';
@@ -161,11 +162,19 @@ class _CreateBotPageState extends State<CreateBotPage> {
   @override
   Widget build(BuildContext context) {
     final theme = TideTheme.of(context);
+    final groupAction = _isEdit ? null : TideGlassIsland(
+      tooltip: '新建群聊',
+      onPressed: () => Navigator.push<void>(
+        context, MaterialPageRoute(builder: (_) => const GroupMemberPicker()),
+      ),
+      child: Text('新建群聊', style: TextStyle(color: theme.onBackgroundStrong)),
+    );
     final floatingAppBar = theme.usesMessagingLayout
         ? null
         : TideGlassIslandHeader(
             title: _isEdit ? '编辑机器人' : '创建机器人',
             onBack: () => Navigator.pop(context),
+            trailing: groupAction,
           );
     return TideBackground(
       child: TideIslandScaffold(
@@ -177,6 +186,9 @@ class _CreateBotPageState extends State<CreateBotPage> {
                     fontSize: 18,
                     color: theme.textStrong)),
             centerTitle: true,
+            actions: [if (groupAction != null) Padding(
+              padding: const EdgeInsets.only(right: 8), child: groupAction,
+            )],
             leading: TideTapGesture(
                 onTap: () => Navigator.pop(context),
                 child: Icon(Icons.arrow_back_ios_rounded,

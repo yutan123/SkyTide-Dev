@@ -50,7 +50,7 @@ class ImportedMedia {
 
   Future<String> mapPath(String original) async {
     if (original.isEmpty) return original;
-    final uri = Uri.tryParse(original);
+    final uri = p.isAbsolute(original) ? null : Uri.tryParse(original);
     if (uri != null && uri.hasScheme && uri.scheme != 'file') return original;
     String path;
     try {
@@ -113,7 +113,7 @@ class TransferMedia {
 
   Future<String> mapPath(String original) async {
     if (original.isEmpty) return original;
-    final uri = Uri.tryParse(original);
+    final uri = p.isAbsolute(original) ? null : Uri.tryParse(original);
     if (uri != null && uri.hasScheme && uri.scheme != 'file') return original;
     final path = uri?.scheme == 'file' ? uri!.toFilePath() : original;
     if (!p.isAbsolute(path)) return original;

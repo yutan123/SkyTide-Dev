@@ -9,7 +9,7 @@ import 'full_backup_service.dart';
 
 const backupChoices = <String, String>{
   'settings': '应用设置与接口配置',
-  'chat': '聊天记录与通话记录',
+  'chat': '私聊、群聊与通话记录',
   'memory': '记忆与世界书',
   'posts': '动态与评论',
   'diaries': '日记与生活日程',

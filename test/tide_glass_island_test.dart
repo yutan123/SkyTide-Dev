@@ -647,19 +647,25 @@ void main() {
     },
   );
 
-  testWidgets('creation has two separate islands and returning still pops', (
+  testWidgets('creation keeps separate back, title and new group islands', (
     tester,
   ) async {
     await tester.pumpWidget(_app(TideTheme(), const CreateBotPage(), top: 28));
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
 
-    expect(islands, findsNWidgets(2));
+    expect(islands, findsNWidgets(3));
     final buttonRect = tester.getRect(islands.first);
-    final titleRect = tester.getRect(islands.last);
+    final titleRect = tester.getRect(
+      find.ancestor(of: find.text('创建机器人'), matching: islands),
+    );
+    final groupRect = tester.getRect(
+      find.ancestor(of: find.text('新建群聊'), matching: islands),
+    );
     expect(buttonRect.size, const Size.square(48));
     expect(buttonRect.top, 38);
     expect(titleRect.left, greaterThan(buttonRect.right));
+    expect(groupRect.left, greaterThanOrEqualTo(titleRect.right));
     expect(find.text('创建机器人'), findsOneWidget);
 
     await tester.tap(back);

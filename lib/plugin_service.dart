@@ -1,3 +1,5 @@
+import 'group_chat.dart';
+import 'group_chat_store.dart';
 import 'platform_editor.dart';
 import 'plugin_bot_daily_data.dart';
 import 'reply_display_metadata.dart';
@@ -48,6 +50,16 @@ import 'plugin_conflicts.dart';
 import 'plugin_package_files.dart';
 import 'plugin_device_access.dart';
 import 'package:image_picker/image_picker.dart';
+
+class _PluginGroupScope {
+  _PluginGroupScope(this.pluginId, this.groupId, this.actorId, this.check);
+  final String pluginId;
+  final int groupId;
+  final String? actorId;
+  final Future<void> Function() check;
+  final token = List.generate(24, (_) =>
+      Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+}
 
 class PluginService {
   PluginService._() {
@@ -792,11 +804,17 @@ class PluginService {
   static String toolName(String id, String name) =>
       'tp_${sha256.convert(utf8.encode(id)).toString().substring(0, 16)}_$name';
 
-  Future<List<Map<String, dynamic>>> schemas({String? botId}) async {
+  final _groupScopes = <String, _PluginGroupScope>{};
+
+  bool _groupTools(TidePluginPackage pack) =>
+      (pack.manifest['permissions'] as List? ?? []).contains('group.tools');
+
+  Future<List<Map<String, dynamic>>> schemas({String? botId, int? groupId}) async {
     await initialize();
     return [
       for (final pack in _packages.values)
         if (_running[pack.id]?.closed == false &&
+            (groupId == null || _groupTools(pack)) &&
             await allowsBot(pack.id, botId))
           for (final tool in pack.manifest['tools'] as List? ?? [])
             {
@@ -814,18 +832,25 @@ class PluginService {
     String name,
     Map<String, dynamic> args, {
     String? botId,
+    int? groupId,
+    Future<void> Function()? groupCheck,
   }) async {
     await initialize();
     for (final pack in _orderedPackages()) {
       for (final tool in pack.manifest['tools'] as List? ?? []) {
         if (toolName(pack.id, tool['name'] as String) != name) continue;
+        if (groupId != null && (!_groupTools(pack) ||
+            botId == null ||
+            (await GroupChatStore.instance.get(groupId))?.memberIds.contains(botId) != true)) {
+          return {'result': {'ok': false, 'error': '此插件未获群聊工具权限或机器人不在群中'}};
+        }
         if (!await allowsBot(pack.id, botId))
           return {
             'result': {'ok': false, 'error': '此机器人未启用该插件'},
           };
         final runtime = _running[pack.id];
         if (runtime == null || runtime.closed) break;
-        final session = botId == null
+        final session = botId == null || groupId != null
             ? null
             : PluginChatSession(
                 host: const AppPluginChatHost(),
@@ -834,6 +859,13 @@ class PluginService {
                 assertCurrent: () => _assertBotAllowed(pack, botId),
               );
         if (session != null) _chatSessions[session.token] = session;
+        final groupScope = groupId == null ? null : _PluginGroupScope(
+          pack.id, groupId, botId, () async {
+            await groupCheck?.call();
+            await _assertBotAllowed(pack, botId!);
+          },
+        );
+        if (groupScope != null) _groupScopes[groupScope.token] = groupScope;
         try {
           final checked = PluginContract.values(
             tool['parameters'] as Map,
@@ -842,7 +874,8 @@ class PluginService {
           final value = await runtime.call('tool', tool['name'] as String, {
             '__tideInvocation': true,
             'args': checked,
-            'contextToken': session?.token,
+            'contextToken': groupScope?.token ?? session?.token,
+            if (groupScope != null) 'conversationKind': 'group',
           });
           await _assertCurrent(pack);
           if (!await allowsBot(pack.id, botId)) {
@@ -857,6 +890,7 @@ class PluginService {
             'result': {'ok': false, 'error': error.toString()},
           };
         } finally {
+          if (groupScope != null) _groupScopes.remove(groupScope.token);
           if (session != null) {
             _chatSessions.remove(session.token);
             try {
@@ -871,6 +905,61 @@ class PluginService {
     return {
       'result': {'ok': false, 'error': '插件工具不存在或已停用'},
     };
+  }
+
+  static Map<String, Object?> _groupMessage(GroupMessage message) => {
+    'id': 'group-message:${message.id}',
+    'senderId': message.senderId,
+    'senderName': message.senderName,
+    'role': message.isUser ? 'user' : 'assistant',
+    'text': message.text,
+    'timestamp': message.time,
+    if (message.attachment case final media?)
+      'attachment': {'kind': media.kind, 'name': media.name},
+    'mentions': message.mentions.map((item) => item.memberId).toSet().toList(),
+  };
+
+  Future<void> groupMessageEvent(int groupId, GroupMessage message) async {
+    await initialize();
+    final group = await GroupChatStore.instance.get(groupId);
+    if (group == null) return;
+    for (final pack in _orderedPackages()) {
+      if (!(pack.manifest['hooks'] as List? ?? []).contains('group.message') ||
+          !(pack.manifest['permissions'] as List? ?? []).contains('group.read')) continue;
+      Future<bool> allowed() async {
+        final sender = message.senderId;
+        if (sender != null) return allowsBot(pack.id, sender);
+        for (final member in group.memberIds) {
+          if (await allowsBot(pack.id, member)) return true;
+        }
+        return false;
+      }
+      if (!await allowed()) continue;
+      final runtime = _running[pack.id];
+      if (runtime == null || runtime.closed) continue;
+      final scope = _PluginGroupScope(pack.id, groupId, null, () async {
+        await _assertCurrent(pack);
+        if (!await allowed()) {
+          throw StateError('群聊事件权限已失效');
+        }
+      });
+      _groupScopes[scope.token] = scope;
+      try {
+        await runtime.call('event', 'group.message', {
+          '__tideEvent': true,
+          'contextToken': scope.token,
+          'conversationKind': 'group',
+          'payload': {
+            'conversationId': 'group:$groupId',
+            'message': _groupMessage(message),
+          },
+        });
+      } catch (error) {
+        _log(pack.id, '群聊事件：$error');
+      } finally {
+        _groupScopes.remove(scope.token);
+      }
+    }
   }
 
   bool _canInterceptReply(TidePluginPackage pack) =>
@@ -1540,6 +1629,45 @@ class PluginService {
       return _device(pack, method, args);
     }
     final permissions = pack.manifest['permissions'] as List? ?? [];
+    if (method.startsWith('group.')) {
+      final scope = _groupScopes[args['contextToken']];
+      if (scope == null || scope.pluginId != pack.id) {
+        throw StateError('此 API 需要有效的群聊调用上下文');
+      }
+      await scope.check();
+      final store = GroupChatStore.instance;
+      final group = await store.get(scope.groupId);
+      if (group == null ||
+          (scope.actorId != null && !group.memberIds.contains(scope.actorId))) {
+        throw StateError('群聊上下文已失效');
+      }
+      switch (method) {
+        case 'group.context':
+          return {'conversationId': group.scopedId, 'name': group.name,
+            'memberIds': group.memberIds, 'actorId': scope.actorId};
+        case 'group.getRecentMessages':
+          if (!permissions.contains('group.read')) throw StateError('未声明 group.read 权限');
+          final limit = args['limit'] ?? 20;
+          if (limit is! int || limit < 1 || limit > 100) throw const FormatException('limit 必须为 1～100 的整数');
+          return (await store.history(group.id, limit: limit)).map(_groupMessage).toList();
+        case 'group.sendText':
+          final actor = scope.actorId;
+          if (actor == null || !permissions.contains('group.send')) {
+            throw StateError('发送消息需要群聊工具上下文和 group.send 权限');
+          }
+          final text = PluginMediaContract.text(args['text'], 'text', 16000, required: true);
+          final bot = await DBManager().getBotById(actor);
+          await scope.check();
+          if (!identical(_groupScopes[scope.token], scope)) throw StateError('群聊调用已结束');
+          final id = await store.append(group.id, GroupMessage(
+             actor, bot?['name']?.toString() ?? '机器人', text,
+             DateTime.now().millisecondsSinceEpoch,
+          ));
+          return {'id': 'group-message:$id', 'conversationId': group.scopedId};
+        default:
+          throw StateError('未知群聊 API');
+      }
+    }
     if (method == 'platform.execute') {
       if (!permissions.contains('platform.editor')) {
         throw StateError('未声明 platform.editor 权限');

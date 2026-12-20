@@ -1,3 +1,4 @@
+import 'group_chat_store.dart';
 import 'backup_credential_cipher.dart';
 import 'model_credential_codec.dart';
 import 'model_credentials.dart';
@@ -102,6 +103,8 @@ class FullBackupService {
               'call_sessions',
               'voice_call_records',
               'chat_history',
+              GroupChatStore.messagesTable,
+              GroupChatStore.groupsTable,
             ],
             'memory': [
               'memory_vectors',
@@ -192,6 +195,31 @@ class FullBackupService {
             }
           }
           await copy.execute('VACUUM');
+        } else {
+          // A full backup must not include orphaned attachments from a cleared
+          // or overwritten group, even if those files still exist on disk.
+          var lastId = 0;
+          while (true) {
+            final rows = await copy.query(
+              GroupChatStore.messagesTable,
+              columns: ['id', 'attachment_json'],
+              where: 'id > ? AND attachment_json IS NOT NULL',
+              whereArgs: [lastId],
+              orderBy: 'id ASC',
+              limit: 200,
+            );
+            if (rows.isEmpty) break;
+            for (final row in rows) {
+              await mapTransferValue(row['attachment_json'], (path) async {
+                if (p.isAbsolute(path)) referenced.add(p.normalize(path));
+                return path;
+              });
+            }
+            lastId = rows.last['id'] as int;
+          }
+          final groupMedia = p.join(docs.path, GroupChatStore.mediaDirectory);
+          files.removeWhere((key, path) => key.startsWith('documents/') &&
+              p.isWithin(groupMedia, path) && !referenced.contains(p.normalize(path)));
         }
       } finally {
         await copy.close();

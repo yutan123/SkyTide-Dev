@@ -22,6 +22,9 @@ class PluginMediaContract {
 
     'chat.send',
     'chat.read',
+    'group.tools',
+    'group.read',
+    'group.send',
     'chat.reply.intercept',
     'chat.reply.footer',
     'chat.usage.read',

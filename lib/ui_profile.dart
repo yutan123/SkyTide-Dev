@@ -1,3 +1,5 @@
+import 'group_chat_transfer.dart';
+import 'group_chat_store.dart';
 import 'tide_appearance_surface.dart';
 import 'tide_glass_island.dart';
 import 'tide_settings_group.dart';
@@ -427,15 +429,42 @@ class _ProfilePageState extends State<ProfilePage> {
     );
   }
 
+  Future<({String? botId, int? groupId})?> _pickChatTransferTarget(String action) async {
+    final groups = await GroupChatStore.instance.groups();
+    if (!mounted) return null;
+    if (groups.isNotEmpty) {
+      final selection = await showModalBottomSheet<int>(
+        context: context,
+        builder: (ctx) => SafeArea(child: ListView(
+          shrinkWrap: true,
+          children: [
+            ListTile(leading: const Icon(Icons.person_outline), title: Text('$action私聊记录'),
+                onTap: () => Navigator.pop(ctx, 0)),
+            for (final group in groups)
+              ListTile(leading: const Icon(Icons.groups_outlined),
+                title: Text(group.name), subtitle: Text('$action群聊记录'),
+                onTap: () => Navigator.pop(ctx, group.id)),
+          ],
+        )),
+      );
+      if (selection == null || !mounted) return null;
+      if (selection != 0) return (botId: null, groupId: selection);
+    }
+    final bot = await _pickDataBot('选择要$action聊天记录的机器人');
+    return bot == null ? null : (botId: bot, groupId: null);
+  }
+
   Future<void> _exportSelectedChat() => TransferProgress.guard(() async {
-    final botId = await _pickDataBot('选择要导出的机器人');
-    if (botId == null || !mounted) return;
+    final target = await _pickChatTransferTarget('导出');
+    if (target == null || !mounted) return;
     try {
       await TransferProgress.run(
         context,
         '正在打包聊天记录并准备保存…',
         () => DataTransfer.exclusive(() async {
-          final export = await DBManager().buildChatExport(botId);
+          final export = target.groupId == null
+              ? await DBManager().buildChatExport(target.botId!)
+              : await GroupChatTransfer(GroupChatStore.instance).export(target.groupId!);
           try {
             final saved = await DataTransfer.save(
               export.file,
@@ -463,9 +492,9 @@ class _ProfilePageState extends State<ProfilePage> {
     }
   });
   Future<void> _importSelectedChat() => TransferProgress.guard(() async {
-    final botId = await _pickDataBot('选择要导入到的机器人');
-    if (botId == null || !mounted) return;
-    final confirmed = await _confirmDataOverwrite('聊天记录');
+    final target = await _pickChatTransferTarget('导入');
+    if (target == null || !mounted) return;
+    final confirmed = await _confirmDataOverwrite(target.groupId == null ? '私聊记录' : '所选群聊的聊天记录');
     if (!confirmed || !mounted) return;
     try {
       final count = await TransferProgress.run<int?>(
@@ -474,7 +503,9 @@ class _ProfilePageState extends State<ProfilePage> {
         () => DataTransfer.pickImport<int>(const [
           'zip',
           'json',
-        ], (path) => DBManager().importBotChat(botId, path)),
+        ], (path) => target.groupId == null
+            ? DBManager().importBotChat(target.botId!, path)
+            : GroupChatTransfer(GroupChatStore.instance).import(target.groupId!, path)),
       );
       if (!mounted || count == null) return;
       GlobalNotice.show('已导入 $count 条聊天记录');

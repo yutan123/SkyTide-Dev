@@ -1,3 +1,4 @@
+import 'group_chat_store.dart';
 import 'bot_state.dart';
 import 'chat_look.dart';
 import 'tide_glass_tuning.dart';
@@ -519,6 +520,7 @@ class DBManager {
         await db.execute('PRAGMA secure_delete = ON');
       },
       onOpen: (db) async {
+        await GroupChatStore.ensureSchema(db);
         await db.execute(PluginFailureStore.schema);
         await db.execute(PluginFailureStore.index);
         await _createSkillTables(db);

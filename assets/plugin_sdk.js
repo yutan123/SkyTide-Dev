@@ -28,12 +28,19 @@
     failure.retryable = !!(detail && detail.tideError === 1 && detail.retryable);
     callback.reject(failure);
   };
-  const scoped = token => {
+  const scoped = (token, conversationKind) => {
     const call = (method, options = {}) => {
       if (!token) return Promise.reject(new Error('This API requires a tool invocation or scoped event context'));
       return rpc(method, {...options, contextToken: token});
     };
+    const group = Object.freeze({
+      getContext: () => call('group.context'),
+      getRecentMessages: (options = {}) => call('group.getRecentMessages', options),
+      sendText: options => call('group.sendText', options),
+    });
+    if (conversationKind === 'group') return Object.freeze({conversationKind, group});
     return Object.freeze({
+      conversationKind: 'private',
       sleep: async ms => {
         if (!Number.isSafeInteger(ms) || ms < 1) throw new Error('sleep requires a positive integer in milliseconds');
         // Keep each host RPC within its normal deadline without capping
@@ -182,7 +189,7 @@
     platform: Object.freeze({
       execute: (operation, args = {}) => rpc('platform.execute', { operation, arguments: args }),
     }),
-    capabilities: Object.freeze(['chat.reply.intercept', 'chat.reply.footer', 'chat.reply.footer.card', 'chat.usage.read', 'chat.botData.read', 'chat.scheduleText', 'chat.read', 'chat.send', 'chat.files', 'media.download', 'invocation.context', 'modules.commonjs', 'resources.read', 'ui.web', 'events.chat', 'tasks', 'notifications', 'network.transfer', 'media.requestHeaders', 'network.originPatterns', 'files', 'network.files', 'media.process', 'schema.nested', 'config.ui', 'storage.large', 'tasks.recurring', 'workers', 'runtime.sleep', 'database', 'database.vector', 'ai', 'commands', 'chat.messageActions', 'events.priority', 'network.sockets', 'network.websocket', 'network.stream', 'network.binary', 'network.endpoints', 'crypto', 'auth.pkce', 'auth.oauth', 'credentials', 'background.send', 'background.generate', 'context.inject', 'context.prompts', 'platform.editor']),
+    capabilities: Object.freeze(['chat.reply.intercept', 'chat.reply.footer', 'chat.reply.footer.card', 'chat.usage.read', 'chat.botData.read', 'chat.scheduleText', 'group.tools', 'group.read', 'group.send', 'chat.read', 'chat.send', 'chat.files', 'media.download', 'invocation.context', 'modules.commonjs', 'resources.read', 'ui.web', 'events.chat', 'tasks', 'notifications', 'network.transfer', 'media.requestHeaders', 'network.originPatterns', 'files', 'network.files', 'media.process', 'schema.nested', 'config.ui', 'storage.large', 'tasks.recurring', 'workers', 'runtime.sleep', 'database', 'database.vector', 'ai', 'commands', 'chat.messageActions', 'events.priority', 'network.sockets', 'network.websocket', 'network.stream', 'network.binary', 'network.endpoints', 'crypto', 'auth.pkce', 'auth.oauth', 'credentials', 'background.send', 'background.generate', 'context.inject', 'context.prompts', 'platform.editor']),
     chat: Object.freeze({
       getContext: context => context.chat.getContext(),
       getBotInfo: context => context.chat.getBotInfo(),
@@ -340,11 +347,11 @@
         const handler = tools.get(name);
         if (!handler) throw new Error('Tool not registered: ' + name);
         const wrapped = payload && payload.__tideInvocation === true;
-        return await handler(wrapped ? payload.args : payload, scoped(wrapped ? payload.contextToken : null));
+        return await handler(wrapped ? payload.args : payload, scoped(wrapped ? payload.contextToken : null, wrapped ? payload.conversationKind : null));
       }
       const deviceToken = name === 'ui.action' && payload && payload.__tideDeviceAction;
       const eventWrapped = payload && payload.__tideEvent === true;
-      const baseContext = scoped(eventWrapped ? payload.contextToken : null);
+      const baseContext = scoped(eventWrapped ? payload.contextToken : null, eventWrapped ? payload.conversationKind : null);
       const eventContext = deviceToken ? Object.freeze({
         ...baseContext,
         overlay: Object.freeze({show: options => rpc('overlay.show', {...options, actionToken: deviceToken})}),

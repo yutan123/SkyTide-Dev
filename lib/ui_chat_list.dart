@@ -20,6 +20,7 @@ import 'wallpaper_readability.dart';
 import 'wechat_theme_widgets.dart';
 import 'qq_theme_widgets.dart';
 import 'ui_create_bot.dart';
+import 'ui_group_chat.dart';
 import 'bot_state.dart';
 import 'user_profile_changes.dart';
 
@@ -579,6 +580,10 @@ class ChatListPageState extends State<ChatListPage> {
             ),
           ),
         ),
+        const SliverPadding(
+          padding: EdgeInsets.symmetric(horizontal: 16),
+          sliver: SliverToBoxAdapter(child: GroupChatListSection()),
+        ),
         if (_bots.isEmpty)
           SliverFillRemaining(hasScrollBody: false, child: emptyState)
         else
@@ -675,7 +680,7 @@ class ChatListPageState extends State<ChatListPage> {
                           ],
                         ),
                       ),
-                    Expanded(child: _bots.isEmpty ? emptyState : _list()),
+                    Expanded(child: _list(emptyState)),
                   ],
                 ),
         ),
@@ -727,7 +732,7 @@ class ChatListPageState extends State<ChatListPage> {
         : shell;
   }
 
-  Widget _list() => ListView.builder(
+  Widget _list(Widget emptyState) => ListView.builder(
     padding: TideTheme.of(context).usesMessagingLayout
         ? EdgeInsets.only(
             bottom:
@@ -736,8 +741,15 @@ class ChatListPageState extends State<ChatListPage> {
                 : 0,
           )
         : const EdgeInsets.fromLTRB(16, 4, 16, 100),
-    itemCount: _bots.length,
-    itemBuilder: _botListItem,
+    itemCount: 1 + (_bots.isEmpty ? 1 : _bots.length),
+    itemBuilder: (context, index) => index == 0
+        ? const GroupChatListSection()
+        : _bots.isEmpty
+            ? Padding(
+                padding: const EdgeInsets.only(top: 36),
+                child: emptyState,
+              )
+            : _botListItem(context, index - 1),
   );
 
   Widget _botListItem(BuildContext ctx, int i) {

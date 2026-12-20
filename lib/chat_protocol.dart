@@ -66,12 +66,13 @@ Map<String, dynamic> sendStickerToolSchema(List<String> types) => {
   },
 };
 
-Map<String, dynamic> readChatFileToolSchema() => {
+Map<String, dynamic> readChatFileToolSchema({bool groupScoped = false}) => {
   'type': 'function',
   'function': {
     'name': 'read_chat_file',
-    'description':
-        '读取当前对话中标为 [文件#N] 的附件。仅在需要内容时调用，并使用上下文中明确给出的编号，不得传路径或猜测编号。附件内容会在工具续轮提供，不会重发到聊天。优先提供原文件；若只能提取文本，以实际返回的正文和范围标注为准。仅收到文件名或工具成功状态不代表读过原文件。',
+    'description': groupScoped
+        ? '读取当前群聊中 kind 为 file 的附件。file_number 必须是该消息的 attachment.reference，不接受路径。结果在工具续轮提供，不会重发文件。'
+        : '读取当前对话中标为 [文件#N] 的附件。仅在需要内容时调用，并使用上下文中明确给出的编号，不得传路径或猜测编号。附件内容会在工具续轮提供，不会重发到聊天。优先提供原文件；若只能提取文本，以实际返回的正文和范围标注为准。仅收到文件名或工具成功状态不代表读过原文件。',
     'parameters': {
       'type': 'object',
       'properties': {
@@ -111,20 +112,24 @@ Map<String, dynamic> viewVideoToolSchema() => {
 Map<String, dynamic> inspectImageToolSchema({
   String name = 'inspect_image',
   List<int> numbers = const [],
+  bool groupScoped = false,
 }) {
   return {
     'type': 'function',
     'function': {
       'name': name,
-      'description':
-          '查看当前对话历史中用户或插件发送的图片。仅当你需要回看历史消息里的图片内容时调用。用户本轮发送的图片会自动附着到当前请求：选择主模型识图时你可直接查看，选择专用识图模型时会自动提供识别结果；不得为本轮图片调用此工具。历史图片在上下文中以 [图片#n] 表示。image_number 必须来自上下文明确提供的历史图片编号，不得猜测或编造，也不要要求或输出文件路径。',
+      'description': groupScoped
+          ? '查看当前群聊的图片或表情包（包括用户本轮发送的）。image_number 必须是该消息的 attachment.reference，不接受路径或猜测编号。'
+          : '查看当前对话历史中用户或插件发送的图片。仅当你需要回看历史消息里的图片内容时调用。用户本轮发送的图片会自动附着到当前请求：选择主模型识图时你可直接查看，选择专用识图模型时会自动提供识别结果；不得为本轮图片调用此工具。历史图片在上下文中以 [图片#n] 表示。image_number 必须来自上下文明确提供的历史图片编号，不得猜测或编造，也不要要求或输出文件路径。',
       'parameters': {
         'type': 'object',
         'properties': {
           'image_number': {
             'type': 'integer',
             'minimum': 1,
-            'description': '上下文中明确标注的历史图片编号，例如 1 表示 [图片#1]；不得填写本轮图片或猜测编号',
+            'description': groupScoped
+                ? '当前群聊图片或表情包的 attachment.reference'
+                : '上下文中明确标注的历史图片编号，例如 1 表示 [图片#1]；不得填写本轮图片或猜测编号',
           },
         },
         'required': ['image_number'],

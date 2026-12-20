@@ -151,6 +151,44 @@ List<LifeScheduleSlot> lifeScheduleSlots(
   return slots..sort((a, b) => a.start.compareTo(b.start));
 }
 
+DateTime _lifeScheduleHandoff(List<LifeScheduleSlot> slots, DateTime cutoff) {
+  final nextMinute = DateTime(
+    cutoff.year,
+    cutoff.month,
+    cutoff.day,
+    cutoff.hour,
+    cutoff.minute,
+  ).add(const Duration(minutes: 1));
+  final started = slots.where((slot) => !slot.start.isAfter(cutoff));
+  if (started.isEmpty && slots.isNotEmpty) return slots.first.start;
+  return started.fold(
+    nextMinute,
+    (handoff, slot) => slot.end.isAfter(handoff) ? slot.end : handoff,
+  );
+}
+
+String lifeScheduleFutureRewritePrompt({
+  required String day,
+  required DateTime cutoff,
+  required List<Map<String, dynamic>> existing,
+}) {
+  final slots = lifeScheduleSlots(day, existing);
+  final handoff = _lifeScheduleHandoff(slots, cutoff);
+  final clock =
+      '${handoff.hour.toString().padLeft(2, '0')}:'
+      '${handoff.minute.toString().padLeft(2, '0')}';
+  final start = handoff.day == cutoff.day ? clock : '次日$clock';
+  List<Map<String, dynamic>> entries(bool Function(LifeScheduleSlot) filter) =>
+      slots.where(filter).map((slot) => slot.entry).toList();
+  return '''【仅重排未开始的日程】
+已结束的日程（按时间排序，仅作衔接参考，不要输出）：${jsonEncode(entries((s) => !s.end.isAfter(cutoff)))}
+正在进行的日程（必须保留到结束，不要重排）：${jsonEncode(entries((s) => !s.start.isAfter(cutoff) && s.end.isAfter(cutoff)))}
+未开始的刚性事项（系统保留，不要覆盖或重复输出）：${jsonEncode(entries((s) => s.start.isAfter(cutoff) && s.entry['rigid'] == true))}
+原未开始的可调整事项（供参考）：${jsonEncode(entries((s) => s.start.isAfter(cutoff) && s.entry['rigid'] != true))}
+从 $start 开始衔接，延续已结束和正在进行的安排，不要重新安排起床或重复上午的活动。
+timeline 只输出新的未开始事项。衔接点和相邻时段之间不得留空；在刚性事项开始前结束上一项，结束后接着安排。覆盖原剩余时段直至入睡，可以调整次日醒来时间。''';
+}
+
 /// Use the finish-time cutoff: the model can reply after a new slot begins.
 /// Fixed commitments are retained even for an explicit whole-day rewrite.
 List<Map<String, dynamic>>? mergeLifeScheduleRewrite({
@@ -161,24 +199,33 @@ List<Map<String, dynamic>>? mergeLifeScheduleRewrite({
   required List<Map<String, dynamic>> generated,
 }) {
   final oldSlots = lifeScheduleSlots(day, existing);
-  final protected = oldSlots.where((slot) =>
-      slot.entry['rigid'] == true ||
-      (mode == LifeScheduleRewrite.futureOnly && !slot.start.isAfter(cutoff)));
+  final protected = oldSlots.where(
+    (slot) =>
+        slot.entry['rigid'] == true ||
+        (mode == LifeScheduleRewrite.futureOnly && !slot.start.isAfter(cutoff)),
+  );
   bool overlaps(LifeScheduleSlot a, LifeScheduleSlot b) =>
       a.start.isBefore(b.end) && b.start.isBefore(a.end);
   final proposals = lifeScheduleSlots(day, generated);
   if (mode == LifeScheduleRewrite.wholeDay &&
-      proposals.any((slot) => protected.any((fixed) =>
-          overlaps(slot, fixed) &&
-          !(slot.start == fixed.start &&
-              slot.end == fixed.end &&
-              slot.entry['activity'] == fixed.entry['activity'])))) {
+      proposals.any(
+        (slot) => protected.any(
+          (fixed) =>
+              overlaps(slot, fixed) &&
+              !(slot.start == fixed.start &&
+                  slot.end == fixed.end &&
+                  slot.entry['activity'] == fixed.entry['activity']),
+        ),
+      )) {
     return null;
   }
   final replacement = proposals
-      .where((slot) =>
-          (mode == LifeScheduleRewrite.wholeDay || slot.start.isAfter(cutoff)) &&
-          !protected.any((fixed) => overlaps(slot, fixed)))
+      .where(
+        (slot) =>
+            (mode == LifeScheduleRewrite.wholeDay ||
+                slot.start.isAfter(cutoff)) &&
+            !protected.any((fixed) => overlaps(slot, fixed)),
+      )
       .toList();
   if (replacement.isEmpty) return null;
   for (var i = 1; i < replacement.length; i++) {
@@ -187,20 +234,23 @@ List<Map<String, dynamic>>? mergeLifeScheduleRewrite({
   final merged = [...protected, ...replacement]
     ..sort((a, b) => a.start.compareTo(b.start));
   if (mode == LifeScheduleRewrite.futureOnly) {
-    // Never silently erase a slot the model omitted. Tomorrow's wake time
-    // can change, so only require coverage through the end of today.
+    // Today's remaining timeline must be continuous from the handoff, even
+    // where the original schedule had a gap. Tomorrow's wake time may change.
     final midnight = vitalTime(day, '次日00:00')!;
-    for (final old in oldSlots.where((slot) => slot.start.isAfter(cutoff))) {
-      final end = old.end.isAfter(midnight) ? midnight : old.end;
-      var coveredUntil = old.start;
-      for (final slot in merged) {
-        if (!slot.end.isAfter(coveredUntil)) continue;
-        if (slot.start.isAfter(coveredUntil)) break;
-        coveredUntil = slot.end;
-        if (!coveredUntil.isBefore(end)) break;
-      }
-      if (coveredUntil.isBefore(end)) return null;
+    var coveredUntil = _lifeScheduleHandoff(oldSlots, cutoff);
+    var requiredEnd = coveredUntil;
+    for (final slot in [...oldSlots, ...replacement]) {
+      if (!slot.start.isAfter(cutoff)) continue;
+      final end = slot.end.isAfter(midnight) ? midnight : slot.end;
+      if (end.isAfter(requiredEnd)) requiredEnd = end;
     }
+    for (final slot in merged) {
+      if (!slot.end.isAfter(coveredUntil)) continue;
+      if (slot.start.isAfter(coveredUntil)) break;
+      coveredUntil = slot.end;
+      if (!coveredUntil.isBefore(requiredEnd)) break;
+    }
+    if (coveredUntil.isBefore(requiredEnd)) return null;
   }
   return merged.map((slot) => slot.entry).toList();
 }
@@ -507,15 +557,12 @@ class LifeScheduleService {
     final db = DBManager();
     final key = date ?? dateKey();
     final old = await db.getLifeSchedule(botId, key);
-    if (rewrite == null && await db.getLifeScheduleControl(botId, key) != null) {
+    if (rewrite == null &&
+        await db.getLifeScheduleControl(botId, key) != null) {
       return old;
     }
     Map<String, dynamic>? unchanged() => rewrite == null ? old : null;
-    final scope = rewrite == LifeScheduleRewrite.futureOnly
-        ? '\n这是仅重排未开始时段的请求。已开始的时段与全部刚性事项必须原样保留，'
-          '新安排从原第一个未开始时段的起点接续。保留原主题、心情和穿搭。'
-          '覆盖原剩余时段直至入睡，不留空档；可以调整次日醒来时间。'
-        : '';
+    final futureOnly = rewrite == LifeScheduleRewrite.futureOnly;
     final all = await pools();
     final random = Random();
     String choose(String type) {
@@ -528,21 +575,36 @@ class LifeScheduleService {
     final outfitStyle = choose('outfits');
     final scheduleType = choose('types');
     final weatherPool = (all['weather'] ?? const <String>[]).join('、');
+    final vitalContext = BotVitalSignsService.instance.context(
+      await BotVitalSignsService.instance.snapshot(botId),
+    );
+    final requestedAt = DateTime.now();
+    if (rewrite != null && dateKey(requestedAt) != key) return null;
+    final scope = futureOnly
+        ? lifeScheduleFutureRewritePrompt(
+            day: key,
+            cutoff: requestedAt,
+            existing: old == null ? [] : _timeline(old),
+          )
+        : '从你决定的起床时间安排当天生活，直到下一次睡觉结束。';
+    final previous = futureOnly && old != null
+        ? '沿用原主题、心情和穿搭：${old['outfit'] ?? ''}。'
+        : '已有日程（保留刚性事项）：${jsonEncode(old)}';
     final result = await AIManager().sendMessage(
       task: AIRequestTask.lifeSchedule,
       botId: botId,
       text:
           '''这是内部日程任务，不要和用户聊天。请只输出 JSON。
-今天是 $key。当前本地时间：${DateTime.now().toIso8601String()}。为自己生成真实连续的拟人化生活状态。\n已有日程（保留刚性事项）：${jsonEncode(old)}
-${BotVitalSignsService.instance.context(await BotVitalSignsService.instance.snapshot(botId))}
-主题：$theme；心情：$mood；穿搭风格：$outfitStyle；日程类型：$scheduleType。
+今天是 $key。当前本地时间：${requestedAt.toIso8601String()}。为自己生成真实连续的拟人化生活状态。\n$previous
+$vitalContext
+主题：${(futureOnly ? old : null)?['theme'] ?? theme}；心情：${(futureOnly ? old : null)?['mood'] ?? mood}；穿搭风格：${(futureOnly ? old : null)?['outfit_style'] ?? outfitStyle}；日程类型：$scheduleType。
 可用天气池：$weatherPool。你必须根据全天时间合理选择天气，并让相邻时段天气平缓变化；无需使用全部天气，禁止无理由的大幅跳变。
 
 【重要】睡眠时间要求：
 - 你自己决定今晚的入睡时间和明早的起床时间
 - 睡眠时长建议在 7-9 小时区间，根据人设与状态在这个区间内决定
 - 入睡时间和起床时间不固定，由你根据今天的安排和心情决定
-- 在 timeline 中必须包含睡觉时段，格式如：{"time":"23:30","end_time":"次日07:00","activity":"睡觉","weather":"...","rigid":false}
+- 若睡觉还未开始且不是已保留的刚性事项，在 timeline 中安排睡觉，格式如：{"time":"23:30","end_time":"次日07:00","activity":"睡觉","weather":"...","rigid":false}
 - end_time 如果是第二天，必须加"次日"前缀
 
 【重要】步数分配要求：
@@ -554,7 +616,8 @@ ${BotVitalSignsService.instance.context(await BotVitalSignsService.instance.snap
 首次生成时请同时给出 body 对象，依据人设已有身高体重，缺失则生成适合角色且无需性别判断的稳定初始数据；字段 height(cm)、weight(kg)、heart(静息平均心率)、temperature；不要生成血压字段。
 输出格式（首次 body 必填；已有身体数据时不要重新生成身高）：
 {"body":{"height":170,"weight":60,"heart":70,"temperature":36.5},"theme":"...","mood":"...","outfit_style":"$outfitStyle","outfit":"详细完整的从头到脚穿搭、鞋袜、材质、配饰、发型与整体氛围","sleep_plan_start":"23:30","sleep_plan_end":"次日07:00","timeline":[{"time":"09:00","end_time":"10:30","activity":"...","weather":"晴","steps":800,"rigid":false}]}
-从你决定的起床时间安排当天生活，直到下一次睡觉结束。不要使用固定的09:00或23:00。按任务实际耗时自由安排足够多的连续时段，短任务不要虚构为一小时，不能重叠，不能留出不合理的大空档；每条都必须提供晚于开始时间的 end_time。必须包含一条睡觉时段（从入睡到起床）。刚性事项仅限上班、已预约、就医、重要工作等不可随意改变的事情。$scope$extra''',
+不要使用固定的09:00或23:00。按任务实际耗时自由安排足够多的连续时段，短任务不要虚构为一小时，不能重叠，不能留出不合理的大空档；每条都必须提供晚于开始时间的 end_time。刚性事项仅限上班、已预约、就医、重要工作等不可随意改变的事情。
+$scope$extra''',
       persistResponse: false,
       includeChatHistory: false,
       enableAutoSummary: false,

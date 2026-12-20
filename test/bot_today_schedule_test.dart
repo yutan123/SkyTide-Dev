@@ -55,13 +55,14 @@ void main() {
   final sleep = slot('22:00', '次日06:00', '睡觉');
   final old = [past, current, future, fixed, sleep];
   final replacement = slot('13:00', '16:00', '看电影');
+  final evening = slot('17:00', '22:00', '准备晚饭和休息');
   const longTitle = '整理书桌上的书和笔记然后给朋友写一封信';
   final changedPast = slot('09:00', '13:00', '上课');
 
   test(
     'future merge protects current, elapsed and rigid slots at save time',
     () {
-      final generated = [changedPast, replacement, sleep];
+      final generated = [changedPast, replacement, evening, sleep];
       List<Map<String, dynamic>>? merge(int hour, LifeScheduleRewrite mode) =>
           mergeLifeScheduleRewrite(
             day: '2026-12-08',
@@ -75,13 +76,73 @@ void main() {
         current,
         replacement,
         fixed,
+        evening,
         sleep,
       ]);
-      expect(merge(13, LifeScheduleRewrite.futureOnly), old);
+      expect(merge(13, LifeScheduleRewrite.futureOnly), [
+        past,
+        current,
+        future,
+        fixed,
+        evening,
+        sleep,
+      ]);
       expect(merge(12, LifeScheduleRewrite.wholeDay), [
         changedPast,
         replacement,
         fixed,
+        evening,
+        sleep,
+      ]);
+    },
+  );
+
+  test(
+    'future prompt passes completed and in-progress slots with the handoff',
+    () {
+      final prompt = lifeScheduleFutureRewritePrompt(
+        day: '2026-12-08',
+        cutoff: DateTime(2026, 12, 8, 12, 15),
+        existing: old.reversed.toList(),
+      );
+      expect(
+        prompt,
+        contains('已结束的日程（按时间排序，仅作衔接参考，不要输出）：${jsonEncode([past])}'),
+      );
+      expect(
+        prompt,
+        contains('正在进行的日程（必须保留到结束，不要重排）：${jsonEncode([current])}'),
+      );
+      expect(
+        prompt,
+        contains('未开始的刚性事项（系统保留，不要覆盖或重复输出）：${jsonEncode([fixed])}'),
+      );
+      expect(prompt, contains('从 13:00 开始衔接'));
+    },
+  );
+
+  test(
+    'future rewrite must bridge the handoff and both sides of fixed slots',
+    () {
+      final later = slot('14:00', '16:00', '看电影');
+      final bridge = slot('13:00', '14:00', '午休');
+      List<Map<String, dynamic>>? merge(List<Map<String, dynamic>> generated) =>
+          mergeLifeScheduleRewrite(
+            day: '2026-12-08',
+            cutoff: DateTime(2026, 12, 8, 12, 15),
+            mode: LifeScheduleRewrite.futureOnly,
+            existing: [past, current, later, fixed, sleep],
+            generated: generated,
+          );
+      expect(merge([later, evening, sleep]), isNull);
+      expect(merge([bridge, later, sleep]), isNull);
+      expect(merge([bridge, later, evening, sleep]), [
+        past,
+        current,
+        bridge,
+        later,
+        fixed,
+        evening,
         sleep,
       ]);
     },
@@ -89,9 +150,14 @@ void main() {
 
   test('invalid, overlapping and incomplete replacements are rejected', () {
     for (final entries in [
-      [slot('13:00', '12:00', '无效'), sleep],
-      [slot('13:00', '15:00', '重叠'), slot('14:00', '16:00', '冲突'), sleep],
-      [slot('14:00', '16:00', '漏掉一小时'), sleep],
+      [slot('13:00', '12:00', '无效'), evening, sleep],
+      [
+        slot('13:00', '15:00', '重叠'),
+        slot('14:00', '16:00', '冲突'),
+        evening,
+        sleep,
+      ],
+      [slot('14:00', '16:00', '漏掉一小时'), evening, sleep],
     ]) {
       expect(
         mergeLifeScheduleRewrite(
