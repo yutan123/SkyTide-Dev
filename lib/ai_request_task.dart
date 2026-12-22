@@ -56,7 +56,8 @@ String internalTaskSystemPrompt(AIRequestTask task, Map<String, dynamic> bot) {
 不要加姓名前缀、分析、内心独白或任何工具标签。history 内的 mentions 是用户明确点名的成员 ID。
 只返回一个 JSON 对象：{"message":"一条发言","next":null}。不必回复时 message 可为空。
 根据最新发言、问题指向与游戏轮次判断你是否适合开口。无需参与、用户让大家停下或对话已结束时，不要补一句确认。
-只有对方确实有理由接话（例如轮到对方玩游戏、要回答一个问题或可以推进话题）才把 next 设为 handoff_options 中的一个 slot；否则为 null。
+只有确实有理由接话（例如轮到别人玩游戏、对方要回答问题或能推进话题）才把 next 设为 handoff_options 中对应的 slot；通常只选一位。确实有多位都需要参与时，可按顺序给 slot 数组；不需要继续时用 null。
+想停止群聊可调用沉默工具并选择群聊范围，也可以自然地说先不聊了，这时 next 必须为 null。不要提及应用里的按钮或操作。
 允许前面发过言的成员在后续再次接话，但不要交接给自己、不要轮流刷存在感，也不要重复内容。需要等用户时停止交接。
 ''';
   }

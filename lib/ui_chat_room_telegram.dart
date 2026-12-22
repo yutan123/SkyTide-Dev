@@ -1,107 +1,12 @@
 part of 'ui_chat_room.dart';
 
 extension _TelegramChat on _ChatRoomPageState {
-  Widget _telegramHeader() {
-    final theme = TideTheme.of(context);
-    Widget button(IconData icon, String label, VoidCallback action) =>
-        TelegramGlass(
-          fillOpacity: theme.isDark ? .48 : .52,
-          child: SizedBox(
-            width: 48,
-            height: 48,
-            child: IconButton(
-              tooltip: label,
-              onPressed: action,
-              icon: Icon(icon, color: theme.textStrong),
-            ),
-          ),
-        );
-    return SafeArea(
-      bottom: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(7, 5, 7, 12),
-        child: Row(
-          children: [
-            button(
-              Icons.arrow_back_rounded,
-              '返回',
-              () => Navigator.pop(context),
-            ),
-            const SizedBox(width: 7),
-            Expanded(
-              child: TelegramGlass(
-                fillOpacity: theme.isDark ? .48 : .52,
-                child: tideAppearanceSurface(
-                  context,
-                  'chat.header',
-                  SizedBox(
-                    height: 48,
-                    child: Stack(
-                      alignment: Alignment.center,
-                      children: [
-                        Positioned(
-                          left: 3,
-                          child: SkyTideAvatar(
-                            name: _bot['name']?.toString() ?? '',
-                            path: _bot['avatar']?.toString(),
-                            size: 42,
-                            radius: 21,
-                          ),
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 48),
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              AnimatedAlign(
-                                duration: const Duration(milliseconds: 260),
-                                curve: Curves.easeOutCubic,
-                                alignment: _typing
-                                    ? const Alignment(0, -.55)
-                                    : Alignment.center,
-                                child: Text(
-                                  _bot['name']?.toString() ?? '',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 17,
-                                    fontWeight: FontWeight.w600,
-                                    color: theme.textStrong,
-                                  ),
-                                ),
-                              ),
-                              Align(
-                                alignment: const Alignment(0, .72),
-                                child: AnimatedOpacity(
-                                  duration: const Duration(milliseconds: 180),
-                                  opacity: _typing ? 1 : 0,
-                                  child: Text(
-                                    '正在输入中…',
-                                    style: TextStyle(
-                                      fontSize: 10,
-                                      color: theme.primary,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  material: 'frosted',
-                  radius: BorderRadius.circular(24),
-                ),
-              ),
-            ),
-            const SizedBox(width: 7),
-            TelegramChatMenuIsland(onPressed: _telegramChatMenu),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget _telegramHeader() => MessagingRoomHeader(
+    title: _bot['name']?.toString() ?? '',
+    avatar: _bot['avatar']?.toString(),
+    subtitle: _typing ? '正在输入中…' : null,
+    onTelegramMenu: _telegramChatMenu,
+  );
 
   bool _telegramStartsDay(int index) => telegramStartsNewDay(
     (_msgs[index]['timestamp'] as num?)?.toInt() ?? 0,
@@ -246,127 +151,40 @@ extension _TelegramChat on _ChatRoomPageState {
 
   Widget _telegramInputBar() {
     final theme = TideTheme.of(context);
-    final hasContent =
-        _hasText ||
-        _pendingImages.isNotEmpty ||
-        _pendingDocuments.isNotEmpty ||
-        _pendingExpression != null;
-    return SafeArea(
-      top: false,
-      bottom: !_emojiPanelMounted,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(8, 5, 8, 8),
-        child: TelegramGlass(
-          radius: 32,
-          child: tideAppearanceSurface(
-            context,
-            'chat.input',
-            Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_pendingImages.isNotEmpty || _pendingDocuments.isNotEmpty)
-                  _attachmentPreview(theme),
-                if (_pendingExpression != null)
-                  _pendingExpressionPreview(theme),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    IconButton(
-                      tooltip: _showEmojiPanel ? '键盘' : '表情',
-                      icon: Icon(
-                        _showEmojiPanel
-                            ? Icons.keyboard_outlined
-                            : Icons.sentiment_satisfied_alt_outlined,
-                        size: 27,
-                        color: theme.textWeak,
-                      ),
-                      onPressed: () {
-                        if (_showEmojiPanel) {
-                          _setEmojiPanel(false);
-                          _inputFocus.requestFocus();
-                        } else {
-                          _toggleEmojiPanel();
-                        }
-                      },
-                    ),
-                    Expanded(
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxHeight: 136),
-                        child: TextField(
-                          controller: _msgC,
-                          focusNode: _inputFocus,
-                          contextMenuBuilder: androidTextContextMenu,
-                          minLines: 1,
-                          maxLines: 5,
-                          style: TextStyle(
-                            fontFamily: 'TideFont',
-                            fontSize: 16,
-                            color: theme.textStrong,
-                          ),
-                          decoration: InputDecoration(
-                            hintText: _isRecording
-                                ? '录音中 $_recSecs 秒…'
-                                : '输入消息',
-                            hintStyle: TextStyle(color: theme.textWeak),
-                            border: InputBorder.none,
-                            enabledBorder: InputBorder.none,
-                            focusedBorder: InputBorder.none,
-                            contentPadding: const EdgeInsets.symmetric(
-                              vertical: 13,
-                            ),
-                          ),
-                          onSubmitted: (_) => _sendFromComposer(),
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      tooltip: '添加附件',
-                      onPressed: _telegramAttachments,
-                      icon: Icon(
-                        Icons.attach_file_rounded,
-                        size: 27,
-                        color: theme.textWeak,
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.all(3),
-                      child: SizedBox(
-                        width: 44,
-                        height: 44,
-                        child: Material(
-                          color: telegramGreen,
-                          shape: const CircleBorder(),
-                          child: TideInkButton(
-                            customBorder: const CircleBorder(),
-                            onTap: hasContent
-                                ? (_loading ? null : _sendFromComposer)
-                                : ((!_isRecording &&
-                                          _sendVoiceCooldown.isBlocked)
-                                      ? null
-                                      : _toggleRec),
-                            child: Icon(
-                              hasContent
-                                  ? Icons.arrow_upward_rounded
-                                  : (_isRecording
-                                        ? Icons.stop_rounded
-                                        : Icons.mic_none_rounded),
-                              color: Colors.white,
-                              size: 28,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-            material: 'frosted',
-            radius: BorderRadius.circular(32),
-          ),
-        ),
-      ),
+    return ConversationComposer(
+      controller: _msgC,
+      focusNode: _inputFocus,
+      hasContent:
+          _hasText ||
+          _pendingImages.isNotEmpty ||
+          _pendingDocuments.isNotEmpty ||
+          _pendingExpression != null,
+      isRecording: _isRecording,
+      recordSeconds: _recSecs,
+      showEmojiPanel: _showEmojiPanel,
+      emojiPanelMounted: _emojiPanelMounted,
+      onSend: _loading ? null : _sendFromComposer,
+      onToggleEmoji: _telegramToggleComposerEmoji,
+      onAddAttachment: (_) => _telegramAttachments(),
+      onPickSource: _pickMediaSource,
+      onRecord: !_isRecording && _sendVoiceCooldown.isBlocked
+          ? null
+          : _toggleRec,
+      previews: [
+        if (_pendingImages.isNotEmpty || _pendingDocuments.isNotEmpty)
+          _attachmentPreview(theme),
+        if (_pendingExpression != null) _pendingExpressionPreview(theme),
+      ],
     );
+  }
+
+  void _telegramToggleComposerEmoji() {
+    if (_showEmojiPanel) {
+      _setEmojiPanel(false);
+      _inputFocus.requestFocus();
+    } else {
+      _toggleEmojiPanel();
+    }
   }
 
   Future<void> _telegramAttachments() async {
@@ -502,7 +320,7 @@ extension _TelegramChat on _ChatRoomPageState {
                                 onTap: () => _selectSticker(sticker),
                                 child: Padding(
                                   padding: const EdgeInsets.all(6),
-                                  child: _localStickerPreview(
+                                  child: chatStickerPreview(
                                     sticker['file_path']?.toString() ?? '',
                                     fit: BoxFit.contain,
                                   ),

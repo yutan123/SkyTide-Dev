@@ -1,12 +1,14 @@
+import 'chat_shared_media.dart';
+import 'chat_room_header.dart';
+import 'chat_message_content_widgets.dart';
 import 'chat_look.dart';
 import 'chat_look_widgets.dart';
 import 'chat_room_components.dart';
+import 'chat_plugin_toolbar.dart';
 import 'tide_appearance_surface.dart';
 import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
-import 'telegram_stamped_text.dart';
 import 'messaging_voice_message.dart';
 import 'chat_media_groups.dart';
-import 'chat_media_gallery.dart';
 import 'chat_media_stack.dart';
 import 'telegram_message_metadata.dart';
 import 'reply_display_metadata.dart';
@@ -15,12 +17,9 @@ import 'telegram_attachment_sheet.dart';
 import 'telegram_theme_widgets.dart';
 import 'chat_header_color.dart';
 import 'bot_avatar_crop_page.dart';
-import 'image_detail_page.dart';
 import 'proactive_request_gate.dart';
 import 'media_storage_service.dart';
 import 'chat_message_debounce.dart';
-import 'photo_image_provider.dart';
-import 'chat_image.dart';
 import 'tide_popover.dart';
 import 'plugin_message_action.dart';
 import 'plugin_service.dart';
@@ -40,7 +39,6 @@ import 'chat_stream_pacing.dart';
 import 'chat_message_display.dart';
 import 'dart:io';
 import 'dart:convert';
-import 'code_card.dart';
 import 'dart:async';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/material.dart';
@@ -78,9 +76,6 @@ import 'chat_protocol.dart';
 import 'ui_call.dart';
 import 'ui_space_square.dart';
 import 'world_book_service.dart';
-import 'link_preview_service.dart';
-import 'link_preview_models.dart';
-import 'link_preview_cards.dart';
 import 'platform_video_resolver.dart';
 
 part 'ui_chat_room_telegram.dart';
@@ -150,102 +145,6 @@ final _emojiCategoryIcons = <String, (IconData, String)>{
   'objects': (Icons.lightbulb_outline_rounded, '物品'),
   'symbols': (Icons.tag_rounded, '符号'),
 };
-
-class _StableLinkPreviewCard extends StatefulWidget {
-  const _StableLinkPreviewCard({
-    super.key,
-    required this.url,
-    required this.isUser,
-    this.isSearchSource = false,
-  });
-  final String url;
-  final bool isUser;
-  final bool isSearchSource;
-
-  @override
-  State<_StableLinkPreviewCard> createState() => _StableLinkPreviewCardState();
-}
-
-class _StableLinkPreviewCardState extends State<_StableLinkPreviewCard> {
-  late Future<LinkPreviewData> _future;
-
-  @override
-  void initState() {
-    super.initState();
-    _future = LinkPreviewService.instance.fetchPreview(widget.url);
-  }
-
-  @override
-  void didUpdateWidget(covariant _StableLinkPreviewCard oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url) {
-      _future = LinkPreviewService.instance.fetchPreview(widget.url);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return FutureBuilder<LinkPreviewData>(
-      future: _future,
-      builder: (context, snapshot) {
-        final theme = TideTheme.of(context);
-        if (snapshot.connectionState == ConnectionState.waiting) {
-          return _previewLoading(theme);
-        }
-        final data = snapshot.data;
-        if (data == null || !data.isAvailable) return const SizedBox.shrink();
-        return widget.isSearchSource || data.type == LinkType.web
-            ? WebLinkCard(
-                data: data,
-                isUser: widget.isUser,
-                originalUrl: widget.url,
-              )
-            : VideoShareCard(data: data, isUser: widget.isUser);
-      },
-    );
-  }
-
-  Widget _previewLoading(TideTheme theme) {
-    return tideAppearanceSurface(
-      context,
-      'card.link',
-      ChatLookCard(
-        constraints: BoxConstraints(
-          maxWidth: MediaQuery.sizeOf(context).width * .75,
-        ),
-        margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: theme.buttonSecondary,
-          borderRadius: BorderRadius.circular(16),
-        ),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: theme.textWeak,
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                '正在加载链接预览...',
-                style: TextStyle(
-                  fontSize: 12,
-                  color: theme.textWeak,
-                  fontFamily: 'TideFont',
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
 
 class ChatRoomPage extends StatefulWidget {
   final Map<String, dynamic> botData;
@@ -350,8 +249,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
   static const double _qqHeaderHeight = 48;
   double _glassHeaderHeight = 0;
   bool _floatingChatHeader(TideTheme theme) =>
-      !theme.usesMessagingLayout &&
-      effectiveChatMaterial(theme, ChatLookPart.header).isFloatingHeader;
+      usesFloatingSkyTideChatHeader(theme);
   double _wechatComposerHeight = 76;
   bool _showSearchSources = false;
   late Map<String, dynamic> _bot;
@@ -1109,23 +1007,6 @@ class _ChatRoomPageState extends State<ChatRoomPage>
     }
   }
 
-  Widget _localStickerPreview(
-    String path, {
-    required BoxFit fit,
-    int? cacheWidth,
-  }) {
-    if (path.isEmpty || !File(path).existsSync()) {
-      return const ColoredBox(
-        color: Colors.transparent,
-        child: Center(child: Icon(Icons.broken_image_outlined)),
-      );
-    }
-    if (path.toLowerCase().endsWith('.svg')) {
-      return SvgPicture.file(File(path), fit: fit);
-    }
-    return Image.file(File(path), fit: fit, cacheWidth: cacheWidth);
-  }
-
   String _emojiToModelText(String text) {
     var result = text;
     final entries = _emojiNamesByGlyph.entries.toList()
@@ -1355,7 +1236,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                               itemCount: _stickers.length,
                               itemBuilder: (_, index) => TideInkButton(
                                 onTap: () => _selectSticker(_stickers[index]),
-                                child: _localStickerPreview(
+                                child: chatStickerPreview(
                                   _stickers[index]['file_path']?.toString() ??
                                       '',
                                   fit: BoxFit.contain,
@@ -1582,7 +1463,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                             itemCount: _stickers.length,
                             itemBuilder: (_, i) => TideInkButton(
                               onTap: () => _selectSticker(_stickers[i]),
-                              child: _localStickerPreview(
+                              child: chatStickerPreview(
                                 _stickers[i]['file_path']?.toString() ?? '',
                                 fit: BoxFit.contain,
                               ),
@@ -1784,7 +1665,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                             onTap: () => _selectSticker(sticker),
                             child: ClipRRect(
                               borderRadius: BorderRadius.circular(6),
-                              child: _localStickerPreview(
+                              child: chatStickerPreview(
                                 path,
                                 fit: BoxFit.cover,
                               ),
@@ -2991,35 +2872,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
   // ========== 选择图片/文件 ==========
   void _pickMedia(BuildContext triggerContext) async {
     TideHaptics.tap();
-    final r = await showTidePopover<String>(
-      context: triggerContext,
-      preferAbove: true,
-      builder: (_) => const Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TidePopoverItem(
-            icon: Icons.camera_alt_outlined,
-            label: '相机',
-            value: 'camera',
-          ),
-          TidePopoverItem(
-            icon: Icons.image_outlined,
-            label: '照片',
-            value: 'img',
-          ),
-          TidePopoverItem(
-            icon: Icons.play_circle_outline_rounded,
-            label: '视频',
-            value: 'video',
-          ),
-          TidePopoverItem(
-            icon: Icons.attach_file_rounded,
-            label: '文件',
-            value: 'file',
-          ),
-        ],
-      ),
-    );
+    final r = await showChatAttachmentMenu(triggerContext);
     if (!mounted || r == null) return;
     await _pickMediaSource(r);
   }
@@ -3192,20 +3045,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
   }
 
   // ========== 图片预览 ==========
-  void _previewImg(String path) {
-    Navigator.push(
-      context,
-      PageRouteBuilder(
-        pageBuilder: (c, a, s) => ImageDetailPage(
-          path: path,
-          onSave: () =>
-              ChatMediaGallery.saveWithNotice(path, ChatGalleryMedia.image),
-        ),
-        transitionsBuilder: (c, a, s, child) =>
-            FadeTransition(opacity: a, child: child),
-      ),
-    );
-  }
+  void _previewImg(String path) => previewChatImage(context, path);
 
   // ========== 机器人信息弹窗 ==========
   void _showBotInfo() {
@@ -4692,446 +4532,122 @@ class _ChatRoomPageState extends State<ChatRoomPage>
         tideAppearanceFill(context, 'chat.header') ??
         _headerSample ??
         theme.surfaceVariant;
-    final lightSurface = chatLookLightHeader(theme, background);
-    final foreground = chatLookHeaderForeground(theme, background);
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle(
-        statusBarColor: _floatingChatHeader(theme)
-            ? Colors.transparent
-            : background,
-        statusBarIconBrightness: lightSurface
-            ? Brightness.dark
-            : Brightness.light,
-        statusBarBrightness: lightSurface ? Brightness.light : Brightness.dark,
-      ),
-      child: tideAppearanceSurface(
-        context,
-        'chat.header',
-        SkyTideChatHeaderSurface(
-          background: background,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final compact =
-                  theme.chatLook.affects(ChatLookPart.header) &&
-                  constraints.maxWidth < 290;
-              Widget action(
-                IconData icon,
-                VoidCallback onPressed,
-                Color color,
-              ) => IconButton(
-                constraints: compact
-                    ? const BoxConstraints.tightFor(width: 40, height: 48)
-                    : null,
-                padding: compact ? EdgeInsets.zero : null,
-                icon: Icon(icon, size: 20, color: color),
-                onPressed: onPressed,
-              );
-              return Row(
-                children: [
-                  TideTapGesture(
-                    onTap: () {
-                      TideHaptics.tap();
-                      Navigator.pop(context);
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.all(8),
-                      child: Icon(
-                        Icons.arrow_back_ios_rounded,
-                        size: 20,
-                        color: foreground,
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          _bot['name'] as String? ?? '',
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: theme.chatLook.size(
-                              ChatLookMetric.headerTextSize,
-                            ),
-                            fontWeight: FontWeight.w700,
-                            fontFamily: 'TideFont',
-                            color: foreground,
-                          ),
-                        ),
-                        if (_typing)
-                          Text(
-                            '正在输入中...',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: theme.primary,
-                              fontFamily: 'TideFont',
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  action(
-                    Icons.call_rounded,
-                    _openCallPreparation,
-                    theme.primary,
-                  ),
-                  action(
-                    Icons.delete_outline_rounded,
-                    _showDeleteOptions,
-                    foreground.withValues(alpha: .72),
-                  ),
-                  action(
-                    Icons.settings_rounded,
-                    _showModelSettings,
-                    foreground.withValues(alpha: .72),
-                  ),
-                  action(
-                    Icons.menu_rounded,
-                    _showBotInfo,
-                    foreground.withValues(alpha: .72),
-                  ),
-                ],
-              );
-            },
-          ),
+    return SkyTideRoomHeader(
+      title: _bot['name'] as String? ?? '',
+      subtitle: _typing ? '正在输入中...' : null,
+      background: background,
+      floating: _floatingChatHeader(theme),
+      actions: [
+        (
+          icon: Icons.call_rounded,
+          label: null,
+          onPressed: _openCallPreparation,
+          accent: true,
         ),
-        paintFill: false,
-      ),
+        (
+          icon: Icons.delete_outline_rounded,
+          label: null,
+          onPressed: _showDeleteOptions,
+          accent: false,
+        ),
+        (
+          icon: Icons.settings_rounded,
+          label: null,
+          onPressed: _showModelSettings,
+          accent: false,
+        ),
+        (
+          icon: Icons.menu_rounded,
+          label: null,
+          onPressed: _showBotInfo,
+          accent: false,
+        ),
+      ],
     );
   }
 
-  Widget _qqHeader() {
-    final theme = TideTheme.of(context);
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle(
-        statusBarColor: Colors.transparent,
-        statusBarIconBrightness: theme.isDark
-            ? Brightness.light
-            : Brightness.dark,
-        statusBarBrightness: theme.isDark ? Brightness.dark : Brightness.light,
-      ),
-      child: QqFrostedBar(
-        child: tideAppearanceSurface(
-          context,
-          'chat.header',
-          SafeArea(
-            bottom: false,
-            child: SizedBox(
-              height: _qqHeaderHeight,
-              child: Row(
-                children: [
-                  IconButton(
-                    tooltip: '返回',
-                    onPressed: () => Navigator.pop(context),
-                    icon: Icon(
-                      Icons.arrow_back_ios_new,
-                      color: theme.textStrong,
-                      size: 20,
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text(
-                          _bot['name']?.toString() ?? '',
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: theme.textStrong,
-                            fontSize: 17,
-                          ),
-                        ),
-                        if (_typing)
-                          Text(
-                            '正在输入中...',
-                            style: TextStyle(
-                              color: theme.textWeak,
-                              fontSize: 11,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '聊天设置',
-                    icon: Icon(Icons.more_horiz, color: theme.textStrong),
-                    onPressed: () {
-                      _inputFocus.unfocus();
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => QqChatSettingsPage(
-                            actions: [
-                              (
-                                title: '语音通话',
-                                onTap: () {
-                                  _openCallPreparation();
-                                },
-                              ),
-                              (title: '聊天记录管理', onTap: _showDeleteOptions),
-                              (title: '模型设置', onTap: _showModelSettings),
-                              (title: '机器人信息', onTap: _showBotInfo),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                  const SizedBox(width: 6),
-                ],
+  Widget _qqHeader() => MessagingRoomHeader(
+    title: _bot['name']?.toString() ?? '',
+    avatar: _bot['avatar']?.toString(),
+    subtitle: _typing ? '正在输入中...' : null,
+    onMenu: () {
+      _inputFocus.unfocus();
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => QqChatSettingsPage(
+            actions: [
+              (
+                title: '语音通话',
+                onTap: () {
+                  _openCallPreparation();
+                },
               ),
-            ),
+              (title: '聊天记录管理', onTap: _showDeleteOptions),
+              (title: '模型设置', onTap: _showModelSettings),
+              (title: '机器人信息', onTap: _showBotInfo),
+            ],
           ),
-          material: 'frosted',
         ),
-      ),
-    );
-  }
+      );
+    },
+  );
 
   Widget _qqInputBar() {
     final theme = TideTheme.of(context);
-    final canSend =
-        _hasText ||
-        _pendingImages.isNotEmpty ||
-        _pendingDocuments.isNotEmpty ||
-        _pendingExpression != null;
-    Widget tool(
-      String kind,
-      String label,
-      VoidCallback? action, {
-      bool active = false,
-    }) => Expanded(
-      child: IconButton(
-        tooltip: label,
-        padding: const EdgeInsets.all(8),
-        constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
-        style: IconButton.styleFrom(
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        ),
-        onPressed: action,
-        icon: QqIcon(
-          kind: kind,
-          color: active
-              ? qqBlue
-              : (action == null ? theme.textFaint : theme.textStrong),
-          size: 23,
-        ),
-      ),
-    );
-    return QqFrostedBar(
-      child: tideAppearanceSurface(
-        context,
-        'chat.input',
-        SafeArea(
-          top: false,
-          bottom: !_emojiPanelMounted,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 5, 12, 0),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_pendingImages.isNotEmpty || _pendingDocuments.isNotEmpty)
-                  _attachmentPreview(theme),
-                if (_pendingExpression != null)
-                  _pendingExpressionPreview(theme),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Expanded(
-                      child: Container(
-                        constraints: const BoxConstraints(minHeight: 34),
-                        decoration: BoxDecoration(
-                          color: theme.surface,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: TextField(
-                          contextMenuBuilder: androidTextContextMenu,
-                          focusNode: _inputFocus,
-                          controller: _msgC,
-                          minLines: 1,
-                          maxLines: 4,
-                          style: TextStyle(
-                            color: theme.textStrong,
-                            fontSize: 16,
-                          ),
-                          decoration: InputDecoration(
-                            filled: false,
-                            border: InputBorder.none,
-                            enabledBorder: InputBorder.none,
-                            focusedBorder: InputBorder.none,
-                            hintText: _isRecording
-                                ? '正在录音 $_recSecs 秒，再次点击结束'
-                                : '',
-                            hintStyle: TextStyle(
-                              fontSize: 12,
-                              color: theme.textWeak,
-                            ),
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 6,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton(
-                      onPressed: canSend ? _sendFromComposer : null,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: qqBlue,
-                        disabledBackgroundColor: qqBlue.withValues(alpha: .48),
-                        foregroundColor: Colors.white,
-                        disabledForegroundColor: Colors.white70,
-                        minimumSize: const Size(80, 34),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                      child: const Text('发送'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 2),
-                Row(
-                  children: [
-                    tool(
-                      'mic',
-                      _isRecording ? '结束录音' : '录音',
-                      !_isRecording && _sendVoiceCooldown.isBlocked
-                          ? null
-                          : _toggleRec,
-                      active: _isRecording,
-                    ),
-                    tool('photo', '选择图片', () => _pickMediaSource('img')),
-                    tool('camera', '拍照', () => _pickMediaSource('camera')),
-                    tool('video', '上传视频', () => _pickMediaSource('video')),
-                    tool(
-                      'smile',
-                      '表情',
-                      _toggleEmojiPanel,
-                      active: _showEmojiPanel,
-                    ),
-                    tool('file', '上传文件', () => _pickMediaSource('file')),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        material: 'frosted',
-      ),
+    return ConversationComposer(
+      controller: _msgC,
+      focusNode: _inputFocus,
+      hasContent:
+          _hasText ||
+          _pendingImages.isNotEmpty ||
+          _pendingDocuments.isNotEmpty ||
+          _pendingExpression != null,
+      isRecording: _isRecording,
+      recordSeconds: _recSecs,
+      showEmojiPanel: _showEmojiPanel,
+      emojiPanelMounted: _emojiPanelMounted,
+      onSend: _sendFromComposer,
+      onToggleEmoji: _toggleEmojiPanel,
+      onAddAttachment: _pickMedia,
+      onPickSource: _pickMediaSource,
+      onRecord: !_isRecording && _sendVoiceCooldown.isBlocked
+          ? null
+          : _toggleRec,
+      previews: [
+        if (_pendingImages.isNotEmpty || _pendingDocuments.isNotEmpty)
+          _attachmentPreview(theme),
+        if (_pendingExpression != null) _pendingExpressionPreview(theme),
+      ],
     );
   }
 
-  Widget _wechatHeader() {
-    final theme = TideTheme.of(context);
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: SystemUiOverlayStyle(
-        statusBarColor:
-            (tideAppearanceFill(context, 'chat.header') ?? theme.wechatBar),
-        statusBarIconBrightness: theme.isDark
-            ? Brightness.light
-            : Brightness.dark,
-        statusBarBrightness: theme.isDark ? Brightness.dark : Brightness.light,
-      ),
-      child: tideAppearanceSurface(
+  Widget _wechatHeader() => MessagingRoomHeader(
+    title: _bot['name']?.toString() ?? '',
+    avatar: _bot['avatar']?.toString(),
+    subtitle: _typing ? '正在输入中...' : null,
+    onMenu: () {
+      _inputFocus.unfocus();
+      Navigator.push(
         context,
-        'chat.header',
-        ColoredBox(
-          color:
-              (tideAppearanceFill(context, 'chat.header') ?? theme.wechatBar),
-          child: SafeArea(
-            bottom: false,
-            child: Container(
-              height: 56,
-              decoration: BoxDecoration(
-                border: Border(
-                  bottom: BorderSide(color: theme.divider, width: .5),
-                ),
+        MaterialPageRoute(
+          builder: (_) => WechatChatInfoPage(
+            actions: [
+              (
+                title: '语音通话',
+                onTap: () {
+                  _openCallPreparation();
+                },
               ),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 48,
-                    child: IconButton(
-                      tooltip: '返回',
-                      icon: Icon(
-                        Icons.arrow_back_ios_new,
-                        size: 22,
-                        color: theme.textStrong,
-                      ),
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text(
-                          _bot['name']?.toString() ?? '',
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: theme.textStrong,
-                          ),
-                        ),
-                        if (_typing)
-                          Text(
-                            '正在输入中...',
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: theme.textWeak,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                  SizedBox(
-                    width: 48,
-                    child: IconButton(
-                      tooltip: '聊天信息',
-                      icon: Icon(
-                        Icons.more_horiz,
-                        color: theme.textStrong,
-                        size: 24,
-                      ),
-                      onPressed: () {
-                        _inputFocus.unfocus();
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => WechatChatInfoPage(
-                              actions: [
-                                (
-                                  title: '语音通话',
-                                  onTap: () {
-                                    _openCallPreparation();
-                                  },
-                                ),
-                                (title: '聊天记录管理', onTap: _showDeleteOptions),
-                                (title: '模型设置', onTap: _showModelSettings),
-                                (title: '机器人信息', onTap: _showBotInfo),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
-                  ),
-                ],
-              ),
-            ),
+              (title: '聊天记录管理', onTap: _showDeleteOptions),
+              (title: '模型设置', onTap: _showModelSettings),
+              (title: '机器人信息', onTap: _showBotInfo),
+            ],
           ),
         ),
-        paintFill: false,
-      ),
-    );
-  }
+      );
+    },
+  );
 
   Widget _wechatMessageAvatar(bool isUser) => Padding(
     padding: EdgeInsets.only(left: isUser ? 8 : 0, right: isUser ? 0 : 8),
@@ -5433,10 +4949,12 @@ class _ChatRoomPageState extends State<ChatRoomPage>
               ChatLookPart.card,
               ChatLookPart.voice,
               ChatLookPart.file,
-            ].any((part) => switch (effectiveChatMaterial(chatTheme, part)) {
-              ChatLookMaterial.liquid || ChatLookMaterial.satin => true,
-              _ => false,
-            }));
+            ].any(
+              (part) => switch (effectiveChatMaterial(chatTheme, part)) {
+                ChatLookMaterial.liquid || ChatLookMaterial.satin => true,
+                _ => false,
+              },
+            ));
     final messages = ListView.builder(
       key: const PageStorageKey<String>('chat_messages'),
       controller: _scrollC,
@@ -5676,9 +5194,10 @@ class _ChatRoomPageState extends State<ChatRoomPage>
     final sourceUrls = _showSearchSources && _isFinalReplyMessage(m, i)
         ? _decodeSourceUrls(m['sources_json'])
         : const <String>{};
-    Widget buildMessageText() => _buildTextWithLinkPreviews(
-      txt,
-      isUser,
+    Widget buildMessageText() => ChatMessageText(
+      text: txt,
+      outgoing: isUser,
+      dimParentheticals: _dimParentheticalText,
       stamp: telegramInlineStamp ? _telegramMessageStamp(m) : null,
       excludedUrls: sourceUrls,
     );
@@ -5689,7 +5208,6 @@ class _ChatRoomPageState extends State<ChatRoomPage>
     );
     // 只有气泡真正渲染出可见内容时才显示时间：图片/贴纸必须文件真实存在，
     // 文本必须非空，避免生成图片或分段等待时时间先出、内容后到。
-    final imageExists = hasImg && File(imagePath!).existsSync();
     final hasVisibleContent =
         hasSummary ||
         isEmoji ||
@@ -5908,91 +5426,17 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                                   ChatFileBubble(
                                     documentName: documentName,
                                     isUser: isUser,
-                                    onTap: () async {
-                                      try {
-                                        if (documentPath == null ||
-                                            !await File(
-                                              documentPath,
-                                            ).exists()) {
-                                          GlobalNotice.show('文件不存在或已被清理');
-                                          return;
-                                        }
-                                        await const MethodChannel(
-                                          'skytide.native.channel',
-                                        ).invokeMethod<void>('openChatFile', {
-                                          'path': documentPath,
-                                        });
-                                      } on PlatformException catch (error) {
-                                        GlobalNotice.show(
-                                          '打开文件失败：${error.message ?? '无法启动应用选择器'}',
-                                        );
-                                      } catch (_) {
-                                        GlobalNotice.show('打开文件失败，请稍后重试');
-                                      }
-                                    },
+                                    onTap: () =>
+                                        openChatAttachment(documentPath),
                                   ),
                                 ],
-                                if (mediaGroup == null && hasImg && imageExists)
-                                  Padding(
-                                    padding:
+                                if (mediaGroup == null && hasImg)
+                                  ChatPhotoMessage(
+                                    path: imagePath!,
+                                    sticker: isSticker,
+                                    hasText:
                                         txt.isNotEmpty &&
-                                            !separateTelegramPhotoText
-                                        ? EdgeInsets.only(
-                                            bottom: isSticker
-                                                ? 8
-                                                : look.size(
-                                                    ChatLookMetric.imageGap,
-                                                    8,
-                                                  ),
-                                          )
-                                        : isSticker
-                                        ? EdgeInsets.zero
-                                        : EdgeInsets.only(
-                                            bottom: look.size(
-                                              ChatLookMetric.imageGap,
-                                            ),
-                                          ),
-                                    child: GestureDetector(
-                                      onTap: () => _previewImg(imagePath),
-                                      child: isSticker
-                                          ? ClipRRect(
-                                              borderRadius:
-                                                  BorderRadius.circular(12),
-                                              child: SizedBox(
-                                                width: 112,
-                                                height: 112,
-                                                child: _localStickerPreview(
-                                                  imagePath,
-                                                  fit: BoxFit.cover,
-                                                  cacheWidth: 224,
-                                                ),
-                                              ),
-                                            )
-                                          : ChatImage(path: imagePath),
-                                    ),
-                                  )
-                                else if (mediaGroup == null &&
-                                    hasImg &&
-                                    !isSticker)
-                                  Container(
-                                    width: 144,
-                                    height: 72,
-                                    alignment: Alignment.center,
-                                    margin: const EdgeInsets.only(bottom: 4),
-                                    decoration: BoxDecoration(
-                                      color: TideTheme.of(
-                                        context,
-                                      ).buttonSecondary,
-                                      borderRadius: BorderRadius.circular(12),
-                                    ),
-                                    child: Text(
-                                      '图片不可用',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: TideTheme.of(context).textWeak,
-                                        fontFamily: 'TideFont',
-                                      ),
-                                    ),
+                                        !separateTelegramPhotoText,
                                   ),
                                 if (isEmoji && emojiAsset != null)
                                   SizedBox(
@@ -6089,7 +5533,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                       ],
                     ),
                     for (final url in sourceUrls.take(1))
-                      _StableLinkPreviewCard(
+                      ChatLinkPreviewCard(
                         key: ValueKey(url),
                         url: url,
                         isUser: isUser,
@@ -6102,88 +5546,18 @@ class _ChatRoomPageState extends State<ChatRoomPage>
     );
   }
 
-  Widget _pluginCard(String encoded) {
-    Map card;
-    try {
-      final decoded = jsonDecode(encoded);
-      if (decoded is! Map || decoded['title'] is! String) {
-        return const Text('卡片暂不可用');
-      }
-      card = decoded;
-    } catch (_) {
-      return const Text('卡片暂不可用');
-    }
-    final theme = TideTheme.of(context);
-    final hex = card['color']?.toString() ?? '';
-    final rgb = RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(hex)
-        ? int.parse(hex.substring(1), radix: 16)
-        : null;
-    final accent = rgb == null ? theme.primary : Color(0xff000000 | rgb);
-    final icon = switch (card['icon']) {
-      'task' => Icons.task_alt_rounded,
-      'calendar' => Icons.calendar_today_rounded,
-      'star' => Icons.star_rounded,
-      'info' => Icons.info_outline_rounded,
-      _ => Icons.notes_rounded,
-    };
-    final width = switch (card['size']) {
-      'compact' => 235.0,
-      'wide' => 520.0,
-      _ => 315.0,
-    };
-    final prompt = card['prompt']?.toString() ?? '';
-    final body = card['body']?.toString() ?? '';
-    final label = card['actionLabel']?.toString() ?? '';
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: SizedBox(
-        width: width,
-        child: FrostCard(
-          liquid: true,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(icon, color: accent),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      card['title'] as String,
-                      style: TextStyle(
-                        color: theme.textStrong,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              if (body.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(body, style: TextStyle(color: theme.textStrong)),
-              ],
-              if (prompt.isNotEmpty)
-                TextButton(
-                  style: TextButton.styleFrom(
-                    foregroundColor: theme.textStrong,
-                  ),
-                  onPressed: () {
-                    final draft = _msgC.text;
-                    final text = draft.isEmpty ? prompt : '$draft\n$prompt';
-                    _msgC.value = TextEditingValue(
-                      text: text,
-                      selection: TextSelection.collapsed(offset: text.length),
-                    );
-                    _inputFocus.requestFocus();
-                  },
-                  child: Text(label.isEmpty ? '填入提示词' : label),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _pluginCard(String encoded) => ChatPluginMessageCard(
+    encoded: encoded,
+    onFillPrompt: (prompt) {
+      final draft = _msgC.text;
+      final text = draft.isEmpty ? prompt : '$draft\n$prompt';
+      _msgC.value = TextEditingValue(
+        text: text,
+        selection: TextSelection.collapsed(offset: text.length),
+      );
+      _inputFocus.requestFocus();
+    },
+  );
 
   Set<String> _decodeSourceUrls(dynamic raw) {
     if (raw == null || raw.toString().isEmpty) return {};
@@ -6219,365 +5593,21 @@ class _ChatRoomPageState extends State<ChatRoomPage>
 
   // 音频时长由播放器进度组件统一显示.
 
-  // 富文本解析：旁白括号灰化
-  Widget _parseText(String text, bool isUser, {Widget? stamp}) {
-    final codeBlockRegex = RegExp(r'```(\w*)\n([\s\S]*?)```', multiLine: true);
-
-    final matches = codeBlockRegex.allMatches(text);
-    if (matches.isEmpty) {
-      return _renderPlainText(text, isUser, stamp: stamp);
-    }
-
-    final widgets = <Widget>[];
-    int lastEnd = 0;
-
-    for (final match in matches) {
-      if (match.start > lastEnd) {
-        final textPart = text.substring(lastEnd, match.start).trim();
-        if (textPart.isNotEmpty) {
-          widgets.add(_renderPlainText(textPart, isUser));
-        }
-      }
-
-      final language = match.group(1)?.trim();
-      final code = match.group(2)?.trim();
-
-      if (code != null && code.isNotEmpty) {
-        widgets.add(
-          CodeCard(
-            code: code,
-            language: language?.isEmpty == true ? 'code' : language!,
-            isUser: isUser,
-          ),
-        );
-      }
-
-      lastEnd = match.end;
-    }
-
-    if (lastEnd < text.length) {
-      final textPart = text.substring(lastEnd).trim();
-      if (textPart.isNotEmpty) {
-        widgets.add(_renderPlainText(textPart, isUser));
-      }
-    }
-
-    return Column(
-      crossAxisAlignment: isUser
-          ? CrossAxisAlignment.end
-          : CrossAxisAlignment.start,
-      children: widgets,
-    );
-  }
-
-  Widget _renderPlainText(String text, bool isUser, {Widget? stamp}) {
-    final theme = TideTheme.of(context);
-    final baseStyle = !theme.usesMessagingLayout
-        ? chatLookMessageStyle(theme, isUser)
-        : TextStyle(
-            color: theme.isTelegram
-                ? theme.textStrong
-                : theme.isWechat
-                ? (theme.isDark && !isUser
-                      ? theme.textStrong
-                      : const Color(0xFF111111))
-                : (isUser ? Colors.white : theme.textStrong),
-            fontSize: theme.isQq ? 14.5 : (theme.isWechat ? 15 : 14),
-            fontFamily: 'TideFont',
-            height: theme.usesMessagingLayout ? 1.4 : 1.5,
-          );
-    final spans = <TextSpan>[];
-    final reg = RegExp(r'\(.*?\)');
-    final matches = _dimParentheticalText
-        ? reg.allMatches(text)
-        : const <RegExpMatch>[];
-    int last = 0;
-    for (final m in matches) {
-      if (m.start > last) {
-        spans.add(
-          TextSpan(text: text.substring(last, m.start), style: baseStyle),
-        );
-      }
-      spans.add(
-        TextSpan(
-          text: text.substring(m.start, m.end),
-          style: baseStyle.copyWith(
-            color:
-                !theme.usesMessagingLayout &&
-                    (theme.chatLook.affects(ChatLookPart.text) ||
-                        theme.chatLook.color(
-                              isUser
-                                  ? ChatLookColor.outgoing
-                                  : ChatLookColor.incoming,
-                            ) !=
-                            null)
-                ? baseStyle.color?.withValues(alpha: .68)
-                : theme.isWechat
-                ? baseStyle.color?.withValues(alpha: .65)
-                : (isUser
-                      ? Colors.white.withValues(alpha: 0.6)
-                      : theme.textWeak),
-            fontSize: theme.chatLook.metric(ChatLookMetric.textSize) == null
-                ? 12
-                : baseStyle.fontSize! * 12 / 14,
-            fontStyle: FontStyle.italic,
-          ),
-        ),
-      );
-      last = m.end;
-    }
-    if (last < text.length) {
-      spans.add(TextSpan(text: text.substring(last), style: baseStyle));
-    }
-    if (theme.isTelegram) {
-      if (stamp != null) {
-        return TelegramStampedText(
-          text: TextSpan(style: baseStyle, children: spans),
-          stamp: stamp,
-          stampWidth: isUser ? 66 : 44,
-        );
-      }
-      return RichText(
-        textScaler: MediaQuery.textScalerOf(context),
-        text: TextSpan(style: baseStyle, children: spans),
-      );
-    }
-    if (theme.isQq) {
-      return QqBubble(
-        isUser: isUser,
-        child: RichText(
-          textScaler: MediaQuery.textScalerOf(context),
-          textHeightBehavior: const TextHeightBehavior(
-            leadingDistribution: TextLeadingDistribution.even,
-          ),
-          text: TextSpan(style: baseStyle, children: spans),
-        ),
-      );
-    }
-    if (theme.isWechat) {
-      return WechatBubble(
-        isUser: isUser,
-        child: RichText(
-          textScaler: MediaQuery.textScalerOf(context),
-          textHeightBehavior: const TextHeightBehavior(
-            leadingDistribution: TextLeadingDistribution.even,
-          ),
-          text: TextSpan(style: baseStyle, children: spans),
-        ),
-      );
-    }
-    return SkyTideChatBubble(
-      outgoing: isUser,
-      child: RichText(
-        textScaler: MediaQuery.textScalerOf(context),
-        textHeightBehavior:
-            theme.chatLook.metric(ChatLookMetric.textHeight) == null
-            ? chatLookLegacyTextHeight
-            : const TextHeightBehavior(),
-        text: TextSpan(children: spans),
-      ),
-    );
-  }
-
-  /// 构建包含链接预览的文本（新增方法）
-  Widget _buildTextWithLinkPreviews(
-    String text,
-    bool isUser, {
-    Widget? stamp,
-    Set<String> excludedUrls = const {},
-  }) {
-    final urls = LinkPreviewService.extractUrls(
-      text,
-    ).where((url) => !excludedUrls.contains(Uri.parse(url).toString()));
-
-    if (urls.isEmpty) {
-      // 没有链接，直接渲染普通文本
-      return _parseText(text, isUser, stamp: stamp);
-    }
-
-    // 卡片补充预览，消息气泡完整保留分享原文和链接。
-    return Column(
-      crossAxisAlignment: isUser
-          ? CrossAxisAlignment.end
-          : CrossAxisAlignment.start,
-      children: [
-        // 显示所有链接预览卡片
-        for (final url in urls) _buildLinkPreviewCard(url, isUser),
-        _parseText(text, isUser, stamp: stamp),
-      ],
-    );
-  }
-
-  /// 链接预览使用有状态子组件，future 只在 URL 变化时创建，避免消息列表重建时闪回加载态。
-  Widget _buildLinkPreviewCard(String url, bool isUser) {
-    return _StableLinkPreviewCard(key: ValueKey(url), url: url, isUser: isUser);
-  }
-
-  IconData _attachmentIcon(String path) {
-    final extension = path.split('.').last.toLowerCase();
-    if (const {'zip', 'rar', '7z', 'tar', 'gz'}.contains(extension)) {
-      return Icons.folder_zip_rounded;
-    }
-    if (const {
-      'dart',
-      'js',
-      'ts',
-      'py',
-      'java',
-      'kt',
-      'cpp',
-      'c',
-      'html',
-      'css',
-      'json',
-      'yaml',
-      'yml',
-      'xml',
-      'md',
-    }.contains(extension)) {
-      return Icons.code_rounded;
-    }
-    if (const {'pdf', 'doc', 'docx', 'txt', 'rtf'}.contains(extension)) {
-      return Icons.description_rounded;
-    }
-    if (const {'xls', 'xlsx', 'csv'}.contains(extension)) {
-      return Icons.table_chart_rounded;
-    }
-    if (const {'mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'}.contains(extension)) {
-      return Icons.audio_file_rounded;
-    }
-    if (const {'mp4', 'mov', 'mkv', 'avi', 'webm'}.contains(extension)) {
-      return Icons.video_file_rounded;
-    }
-    return Icons.insert_drive_file_rounded;
-  }
-
-  Widget _attachmentPreview(dynamic theme) {
-    final paths = [..._pendingImages, ..._pendingDocuments];
-    if (paths.isEmpty) return const SizedBox.shrink();
-    return SizedBox(
-      height: 62,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: paths.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (_, index) {
-          final path = paths[index];
-          final isImage = _pendingImages.contains(path);
-          return SizedBox(
-            width: isImage ? 62 : 140,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: isImage
-                        ? Image(
-                            image: photoImageProvider(path),
-                            fit: BoxFit.cover,
-                          )
-                        : Tooltip(
-                            message: path.split(Platform.pathSeparator).last,
-                            child: Container(
-                              color: theme.surfaceVariant,
-                              alignment: Alignment.center,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 6,
-                              ),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    _attachmentIcon(path),
-                                    size: 22,
-                                    color: theme.primary,
-                                  ),
-                                  const SizedBox(width: 5),
-                                  Expanded(
-                                    child: Text(
-                                      path.split(Platform.pathSeparator).last,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        color: theme.textWeak,
-                                        fontFamily: 'TideFont',
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                  ),
-                ),
-                Positioned(
-                  top: 0,
-                  right: 0,
-                  child: Material(
-                    color: Colors.black54,
-                    shape: const CircleBorder(),
-                    child: TideInkButton(
-                      customBorder: const CircleBorder(),
-                      onTap: () => setState(() {
-                        _pendingImages.remove(path);
-                        _pendingDocuments.remove(path);
-                      }),
-                      child: const Padding(
-                        padding: EdgeInsets.all(3),
-                        child: Icon(
-                          Icons.close_rounded,
-                          size: 14,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
+  Widget _attachmentPreview(TideTheme theme) => ChatAttachmentPreview(
+    images: _pendingImages,
+    files: _pendingDocuments,
+    onRemove: (path) => setState(() {
+      _pendingImages.remove(path);
+      _pendingDocuments.remove(path);
+    }),
+  );
 
   Widget _pendingExpressionPreview(TideTheme theme) {
     final expression = _pendingExpression!;
-    return SizedBox(
-      height: 62,
-      width: 62,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: expression.isEmoji
-                  ? Image.asset(expression.path, fit: BoxFit.cover)
-                  : _localStickerPreview(expression.path, fit: BoxFit.cover),
-            ),
-          ),
-          Positioned(
-            top: 0,
-            right: 0,
-            child: Material(
-              color: Colors.black54,
-              shape: const CircleBorder(),
-              child: TideInkButton(
-                customBorder: const CircleBorder(),
-                onTap: () => setState(() => _pendingExpression = null),
-                child: const Padding(
-                  padding: EdgeInsets.all(3),
-                  child: Icon(
-                    Icons.close_rounded,
-                    size: 14,
-                    color: Colors.white,
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
+    return ChatExpressionPreview(
+      path: expression.path,
+      emoji: expression.isEmoji,
+      onRemove: () => setState(() => _pendingExpression = null),
     );
   }
 
@@ -6586,18 +5616,27 @@ class _ChatRoomPageState extends State<ChatRoomPage>
 
   Widget _composer() {
     final wechat = TideTheme.of(context).usesMessagingLayout;
+    final botId = _bot['id']?.toString();
+    final input = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (botId != null && botId.isNotEmpty)
+          ChatPluginToolbar(target: (botId: botId, groupId: null)),
+        _inputBar(),
+      ],
+    );
     final composer = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         wechat
-            ? _inputBar()
+            ? input
             : ThemeMeasuredSize(
                 onChange: (size) {
                   if (mounted && (_inputBarHeight - size.height).abs() > .5) {
                     setState(() => _inputBarHeight = size.height);
                   }
                 },
-                child: _inputBar(),
+                child: input,
               ),
         ClipRRect(
           borderRadius: TideTheme.of(context).isQq
@@ -6708,151 +5747,37 @@ class _ChatRoomPageState extends State<ChatRoomPage>
 
   Widget _wechatInputBar() {
     final theme = TideTheme.of(context);
-    final canSend =
-        _hasText ||
-        _pendingImages.isNotEmpty ||
-        _pendingDocuments.isNotEmpty ||
-        _pendingExpression != null;
-    return tideAppearanceSurface(
-      context,
-      'chat.input',
-      DecoratedBox(
-        decoration: BoxDecoration(
-          color:
-              tideAppearanceFill(context, 'chat.input') ?? theme.surfaceVariant,
-          border: Border(top: BorderSide(color: theme.divider, width: .5)),
-        ),
-        child: SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_pendingImages.isNotEmpty || _pendingDocuments.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.all(6),
-                    child: _attachmentPreview(theme),
-                  ),
-                if (_pendingExpression != null)
-                  Padding(
-                    padding: const EdgeInsets.all(6),
-                    child: _pendingExpressionPreview(theme),
-                  ),
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(
-                        minWidth: 40,
-                        minHeight: 40,
-                      ),
-                      tooltip: _isRecording ? '结束录音' : '录音',
-                      onPressed: !_isRecording && _sendVoiceCooldown.isBlocked
-                          ? null
-                          : _toggleRec,
-                      icon: WechatIcon(
-                        kind: 'voice',
-                        size: 24,
-                        color: _isRecording ? Colors.red : theme.textStrong,
-                      ),
-                    ),
-                    Expanded(
-                      child: Container(
-                        constraints: const BoxConstraints(minHeight: 32),
-                        decoration: BoxDecoration(
-                          color: theme.surface,
-                          borderRadius: BorderRadius.circular(5),
-                        ),
-                        child: TextField(
-                          contextMenuBuilder: androidTextContextMenu,
-                          focusNode: _inputFocus,
-                          controller: _msgC,
-                          minLines: 1,
-                          maxLines: 4,
-                          textInputAction: TextInputAction.newline,
-                          style: TextStyle(
-                            fontSize: 15,
-                            color: theme.textStrong,
-                          ),
-                          decoration: InputDecoration(
-                            filled: false,
-                            enabledBorder: InputBorder.none,
-                            focusedBorder: InputBorder.none,
-                            hintText: _isRecording
-                                ? '正在录音 $_recSecs 秒，点击左侧结束'
-                                : '',
-                            hintStyle: TextStyle(
-                              fontSize: 12,
-                              color: theme.textWeak,
-                            ),
-                            border: InputBorder.none,
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 5,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      constraints: const BoxConstraints(
-                        minWidth: 40,
-                        minHeight: 40,
-                      ),
-                      tooltip: _showEmojiPanel ? '收起表情' : '表情',
-                      onPressed: _toggleEmojiPanel,
-                      icon: WechatIcon(
-                        kind: 'smile',
-                        size: 24,
-                        color: theme.textStrong,
-                      ),
-                    ),
-                    if (canSend)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 3, right: 4),
-                        child: TextButton(
-                          onPressed: _sendFromComposer,
-                          style: TextButton.styleFrom(
-                            backgroundColor: theme.primary,
-                            foregroundColor: Colors.white,
-                            minimumSize: const Size(52, 36),
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(5),
-                            ),
-                          ),
-                          child: const Text('发送'),
-                        ),
-                      )
-                    else
-                      TidePopoverAnchor(
-                        builder: (triggerContext) => IconButton(
-                          visualDensity: VisualDensity.compact,
-                          constraints: const BoxConstraints(
-                            minWidth: 40,
-                            minHeight: 40,
-                          ),
-                          tooltip: '图片和文件',
-                          onPressed: () => _pickMedia(triggerContext),
-                          icon: WechatIcon(
-                            kind: 'add',
-                            size: 24,
-                            color: theme.textStrong,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ],
-            ),
+    return ConversationComposer(
+      controller: _msgC,
+      focusNode: _inputFocus,
+      hasContent:
+          _hasText ||
+          _pendingImages.isNotEmpty ||
+          _pendingDocuments.isNotEmpty ||
+          _pendingExpression != null,
+      isRecording: _isRecording,
+      recordSeconds: _recSecs,
+      showEmojiPanel: _showEmojiPanel,
+      emojiPanelMounted: _emojiPanelMounted,
+      onSend: _sendFromComposer,
+      onToggleEmoji: _toggleEmojiPanel,
+      onAddAttachment: _pickMedia,
+      onPickSource: _pickMediaSource,
+      onRecord: !_isRecording && _sendVoiceCooldown.isBlocked
+          ? null
+          : _toggleRec,
+      previews: [
+        if (_pendingImages.isNotEmpty || _pendingDocuments.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.all(6),
+            child: _attachmentPreview(theme),
           ),
-        ),
-      ),
-      paintFill: false,
+        if (_pendingExpression != null)
+          Padding(
+            padding: const EdgeInsets.all(6),
+            child: _pendingExpressionPreview(theme),
+          ),
+      ],
     );
   }
 

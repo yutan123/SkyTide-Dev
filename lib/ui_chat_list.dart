@@ -1,3 +1,4 @@
+import 'group_chat_store.dart';
 import 'tide_appearance_surface.dart';
 import 'coalesced_refresh.dart';
 import 'dart:async';
@@ -38,6 +39,8 @@ class ChatListPageState extends State<ChatListPage> {
   static String? _lastCacheJson;
   static Future<void> _cacheWrite = Future<void>.value();
   List<Map<String, dynamic>> _bots = [];
+  List<GroupChatCardData> _groups = [];
+  late final _groupRefresh = CoalescedRefresh(_loadGroups);
   String _qqUserName = 'SkyTide';
   String? _qqUserAvatar;
   bool _hasLoaded = false;
@@ -59,6 +62,7 @@ class ChatListPageState extends State<ChatListPage> {
   void initState() {
     super.initState();
     _loadQqIdentity();
+    GroupChatStore.revision.addListener(_refreshGroups);
     UserProfileChanges.revision.addListener(_loadQqIdentity);
     final cached = _lastBots;
     if (cached != null) {
@@ -81,6 +85,7 @@ class ChatListPageState extends State<ChatListPage> {
   @override
   void dispose() {
     _chatEvents?.cancel();
+    GroupChatStore.revision.removeListener(_refreshGroups);
     UserProfileChanges.revision.removeListener(_loadQqIdentity);
     super.dispose();
   }
@@ -232,7 +237,44 @@ class ChatListPageState extends State<ChatListPage> {
     }
   }
 
-  Future<void> load() => _refresh.request();
+  Future<void> load() async {
+    await Future.wait([_refresh.request(), _groupRefresh.request()]);
+  }
+
+  void _refreshGroups() => unawaited(_groupRefresh.request());
+
+  Future<void> _loadGroups() async {
+    if (!mounted) return;
+    try {
+      final groups = await GroupChatStore.instance.cards();
+      if (mounted) setState(() => _groups = groups);
+    } catch (error) {
+      debugPrint('[chat_list] group cards load failed: $error');
+    }
+  }
+
+  static int _compareCards(Map<String, dynamic> a, Map<String, dynamic> b) {
+    final aPin = (a['is_pinned'] as num?)?.toInt() ?? 0;
+    final bPin = (b['is_pinned'] as num?)?.toInt() ?? 0;
+    if (aPin != bPin) return bPin.compareTo(aPin);
+    final time = (b['lastTime'] as int).compareTo(a['lastTime'] as int);
+    return time != 0 ? time : a['id'].toString().compareTo(b['id'].toString());
+  }
+
+  List<Map<String, dynamic>> _conversationCards() => <Map<String, dynamic>>[
+    ..._bots,
+    for (final item in _groups)
+      {
+        'id': item.group.scopedId,
+        'group': item.group,
+        'name': item.group.name,
+        'avatar': item.group.avatar,
+        'is_pinned': item.group.pinned ? 1 : 0,
+        'is_disabled': item.group.disabled ? 1 : 0,
+        'preview': chatListPreview(type: 'text', rawContent: item.preview),
+        'lastTime': item.lastTime,
+      },
+  ]..sort(_compareCards);
 
   Future<void> _loadOnce() async {
     if (!mounted) return;
@@ -268,12 +310,6 @@ class ChatListPageState extends State<ChatListPage> {
     }
 
     final previous = {for (final bot in _bots) bot['id']: bot};
-    int compareBots(Map<String, dynamic> a, Map<String, dynamic> b) {
-      final aPin = (a['is_pinned'] as num?)?.toInt() ?? 0;
-      final bPin = (b['is_pinned'] as num?)?.toInt() ?? 0;
-      if (aPin != bPin) return bPin.compareTo(aPin);
-      return (b['lastTime'] as int).compareTo(a['lastTime'] as int);
-    }
 
     // Publish additions and deletions before querying message previews.
     final initial = [
@@ -288,7 +324,7 @@ class ChatListPageState extends State<ChatListPage> {
               0,
           'unread': previous[bot['id']]?['unread'] ?? false,
         },
-    ]..sort(compareBots);
+    ]..sort(_compareCards);
     _applyBots(initial, persist: false);
 
     Future<Map<String, dynamic>> loadPreview(Map<String, dynamic> b) async {
@@ -353,7 +389,7 @@ class ChatListPageState extends State<ChatListPage> {
         await Future.wait(initial.skip(start).take(batchSize).map(loadPreview)),
       );
     }
-    enriched.sort(compareBots);
+    enriched.sort(_compareCards);
     if (mounted && generation == _loadGeneration) {
       _applyBots(enriched);
     }
@@ -491,6 +527,7 @@ class ChatListPageState extends State<ChatListPage> {
   Widget build(BuildContext context) {
     final theme = TideTheme.of(context);
     final topInset = MediaQuery.paddingOf(context).top;
+    final cards = _conversationCards();
     final emptyState = _bots.isEmpty && _loadFailed
         ? Center(
             child: Column(
@@ -580,18 +617,14 @@ class ChatListPageState extends State<ChatListPage> {
             ),
           ),
         ),
-        const SliverPadding(
-          padding: EdgeInsets.symmetric(horizontal: 16),
-          sliver: SliverToBoxAdapter(child: GroupChatListSection()),
-        ),
-        if (_bots.isEmpty)
+        if (cards.isEmpty)
           SliverFillRemaining(hasScrollBody: false, child: emptyState)
         else
           SliverPadding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 100),
             sliver: SliverList.builder(
-              itemCount: _bots.length,
-              itemBuilder: _botListItem,
+              itemCount: cards.length,
+              itemBuilder: (_, index) => _conversationCard(cards[index]),
             ),
           ),
       ],
@@ -680,7 +713,7 @@ class ChatListPageState extends State<ChatListPage> {
                           ],
                         ),
                       ),
-                    Expanded(child: _list(emptyState)),
+                    Expanded(child: _list(cards, emptyState)),
                   ],
                 ),
         ),
@@ -732,7 +765,10 @@ class ChatListPageState extends State<ChatListPage> {
         : shell;
   }
 
-  Widget _list(Widget emptyState) => ListView.builder(
+  Widget _list(
+    List<Map<String, dynamic>> cards,
+    Widget emptyState,
+  ) => ListView.builder(
     padding: TideTheme.of(context).usesMessagingLayout
         ? EdgeInsets.only(
             bottom:
@@ -741,100 +777,142 @@ class ChatListPageState extends State<ChatListPage> {
                 : 0,
           )
         : const EdgeInsets.fromLTRB(16, 4, 16, 100),
-    itemCount: 1 + (_bots.isEmpty ? 1 : _bots.length),
-    itemBuilder: (context, index) => index == 0
-        ? const GroupChatListSection()
-        : _bots.isEmpty
-            ? Padding(
-                padding: const EdgeInsets.only(top: 36),
-                child: emptyState,
-              )
-            : _botListItem(context, index - 1),
+    itemCount: cards.isEmpty ? 1 : cards.length,
+    itemBuilder: (_, index) => cards.isEmpty
+        ? Padding(padding: const EdgeInsets.only(top: 36), child: emptyState)
+        : _conversationCard(cards[index]),
   );
 
-  Widget _botListItem(BuildContext ctx, int i) {
-    final bot = _bots[i];
-    final id = bot['id']?.toString() ?? 'bot_$i';
+  Widget _conversationCard(Map<String, dynamic> bot) {
+    final group = bot['group'] as GroupChat?;
+    final id = bot['id'].toString();
     final key = _botCardKeys.putIfAbsent(id, GlobalKey.new);
+    final VoidCallback open = group == null
+        ? () => _openChat(bot)
+        : () => _openGroup(group);
     return TideTapGesture(
       key: key,
       scaleAmount: TidePressScale.card,
-      onTap: () => _openChat(bot),
+      onTap: open,
       onLongPress: () => showTideSheet(
         context: context,
         height: 232,
-        child: Column(
-          children: [
-            const SizedBox(height: 10),
-            ListTile(
-              leading: Icon(
-                Icons.push_pin_rounded,
-                color: TideTheme.of(context).primary,
-              ),
-              title: Text(
-                ((bot['is_pinned'] as int?) ?? 0) == 1 ? '取消置顶' : '置顶',
-                style: const TextStyle(fontFamily: 'TideFont'),
-              ),
-              onTap: () {
-                Navigator.pop(context);
-                final pin = ((bot['is_pinned'] as int?) ?? 0) == 1 ? 0 : 1;
-                DBManager().toggleBotPin(bot['id'] as String, pin);
-                load();
-              },
-            ).withTidePress,
-            ListTile(
-              leading: Icon(
-                (bot['is_disabled'] == 1 || bot['is_disabled'] == true)
-                    ? Icons.play_circle_outline_rounded
-                    : Icons.pause_circle_outline_rounded,
-                color: const Color(0xFFF39C12),
-              ),
-              title: Text(
-                (bot['is_disabled'] == 1 || bot['is_disabled'] == true)
-                    ? '启用机器人'
-                    : '禁用机器人',
-                style: const TextStyle(fontFamily: 'TideFont'),
-              ),
-              subtitle: const Text(
-                '禁用后机器人不会回复、执行日程或主动消息。',
-                style: TextStyle(fontFamily: 'TideFont', fontSize: 11),
-              ),
-              onTap: () async {
-                Navigator.pop(context);
-                final disabled = isBotDisabled(bot['is_disabled']);
-                await DBManager().updateBot(bot['id'] as String, {
-                  'is_disabled': disabled ? 0 : 1,
-                });
-                load();
-              },
-            ).withTidePress,
-            ListTile(
-              leading: const Icon(
-                Icons.delete_rounded,
-                color: Color(0xFFE74C3C),
-              ),
-              title: const Text(
-                '删除机器人',
-                style: TextStyle(
-                  fontFamily: 'TideFont',
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            children: [
+              const SizedBox(height: 10),
+              ListTile(
+                leading: Icon(
+                  Icons.push_pin_rounded,
+                  color: TideTheme.of(context).primary,
+                ),
+                title: Text(
+                  ((bot['is_pinned'] as int?) ?? 0) == 1 ? '取消置顶' : '置顶',
+                  style: const TextStyle(fontFamily: 'TideFont'),
+                ),
+                onTap: () async {
+                  Navigator.pop(context);
+                  final pin = ((bot['is_pinned'] as int?) ?? 0) == 1 ? 0 : 1;
+                  if (group != null) {
+                    await _changeGroup(
+                      () =>
+                          GroupChatStore.instance.setPinned(group.id, pin == 1),
+                    );
+                  } else {
+                    await DBManager().toggleBotPin(id, pin);
+                    if (mounted) unawaited(load());
+                  }
+                },
+              ).withTidePress,
+              ListTile(
+                leading: Icon(
+                  (bot['is_disabled'] == 1 || bot['is_disabled'] == true)
+                      ? Icons.play_circle_outline_rounded
+                      : Icons.pause_circle_outline_rounded,
+                  color: const Color(0xFFF39C12),
+                ),
+                title: Text(
+                  (bot['is_disabled'] == 1 || bot['is_disabled'] == true)
+                      ? (group == null ? '启用机器人' : '启用群聊')
+                      : (group == null ? '禁用机器人' : '禁用群聊'),
+                  style: const TextStyle(fontFamily: 'TideFont'),
+                ),
+                subtitle: Text(
+                  group == null ? '禁用后机器人不会回复、执行日程或主动消息。' : '暂停群聊，不影响成员的私聊。',
+                  style: const TextStyle(fontFamily: 'TideFont', fontSize: 11),
+                ),
+                onTap: () async {
+                  Navigator.pop(context);
+                  final disabled = isBotDisabled(bot['is_disabled']);
+                  if (group != null) {
+                    await _changeGroup(
+                      () => GroupChatStore.instance.setDisabled(
+                        group.id,
+                        !disabled,
+                      ),
+                    );
+                  } else {
+                    await DBManager().updateBot(id, {
+                      'is_disabled': disabled ? 0 : 1,
+                    });
+                    if (mounted) unawaited(load());
+                  }
+                },
+              ).withTidePress,
+              ListTile(
+                leading: const Icon(
+                  Icons.delete_rounded,
                   color: Color(0xFFE74C3C),
                 ),
-              ),
-              onTap: () {
-                Navigator.pop(context);
-                _deleteBot(bot, key);
-              },
-            ).withTidePress,
-          ],
+                title: Text(
+                  group == null ? '删除机器人' : '删除群聊',
+                  style: const TextStyle(
+                    fontFamily: 'TideFont',
+                    color: Color(0xFFE74C3C),
+                  ),
+                ),
+                onTap: () {
+                  Navigator.pop(context);
+                  if (group == null) {
+                    _deleteBot(bot, key);
+                  } else {
+                    unawaited(confirmGroupDissolution(context, group));
+                  }
+                },
+              ).withTidePress,
+            ],
+          ),
         ),
       ),
       child: Padding(
         padding: EdgeInsets.only(
           bottom: TideTheme.of(context).usesMessagingLayout ? 0 : 10,
         ),
-        child: _card(bot),
+        child: _card(bot, onOpen: open),
       ),
     );
+  }
+
+  Future<void> _changeGroup(Future<void> Function() change) async {
+    try {
+      await change();
+    } catch (error) {
+      debugPrint('[chat_list] group update failed: $error');
+      if (mounted) GlobalNotice.show('群聊更新失败，请重试');
+    }
+  }
+
+  Future<void> _openGroup(GroupChat group) async {
+    if (!_openingBots.add(group.scopedId)) return;
+    try {
+      await Navigator.push<void>(
+        context,
+        MaterialPageRoute(builder: (_) => GroupChatPage(group: group)),
+      );
+    } finally {
+      _openingBots.remove(group.scopedId);
+    }
   }
 
   Widget _wechatRow(Map<String, dynamic> bot) {
@@ -966,14 +1044,14 @@ class ChatListPageState extends State<ChatListPage> {
     );
   }
 
-  Widget _card(Map<String, dynamic> bot) {
+  Widget _card(Map<String, dynamic> bot, {required VoidCallback onOpen}) {
     final av = (bot['avatar'] as String?) ?? '';
     if (TideTheme.of(context).usesMessagingLayout) return _wechatRow(bot);
     return GlassCard(
       appearanceTarget: 'card.bot',
       liquid: true,
       padding: const EdgeInsets.all(14),
-      onTap: () => _openChat(bot),
+      onTap: onOpen,
       child: Row(
         children: [
           Stack(

@@ -18,6 +18,7 @@ class TideGlassIsland extends StatelessWidget {
     this.tooltip,
     this.accent,
     this.circular = false,
+    this.compact = false,
     this.recoil,
   });
 
@@ -29,12 +30,14 @@ class TideGlassIsland extends StatelessWidget {
   final String? tooltip;
   final Color? accent;
   final bool circular;
+  final bool compact;
   final TideButtonRecoil? recoil;
 
   @override
   Widget build(BuildContext context) {
     final theme = TideTheme.of(context);
-    final radius = BorderRadius.circular(size / 2);
+    final height = compact ? 36.0 : size;
+    final radius = BorderRadius.circular(height / 2);
     final tint = accent;
     final fill = tint == null
         ? (theme.useLiquidGlass
@@ -42,10 +45,18 @@ class TideGlassIsland extends StatelessWidget {
               : theme.surface.withValues(alpha: theme.isDark ? .36 : .34))
         : tint.withValues(alpha: theme.isDark ? .15 : .12);
     final content = Container(
-      height: size,
-      constraints: BoxConstraints(minWidth: circular ? size : capsuleMinWidth),
-      width: circular ? size : null,
-      padding: circular ? null : const EdgeInsets.symmetric(horizontal: 15),
+      height: !compact || circular ? height : null,
+      constraints: BoxConstraints(
+        minHeight: height,
+        minWidth: circular ? height : (compact ? 0 : capsuleMinWidth),
+      ),
+      width: circular ? height : null,
+      padding: circular
+          ? null
+          : EdgeInsets.symmetric(
+              horizontal: compact ? 11 : 15,
+              vertical: compact ? 6 : 0,
+            ),
       decoration: BoxDecoration(
         color: fill,
         borderRadius: radius,
@@ -73,7 +84,7 @@ class TideGlassIsland extends StatelessWidget {
     );
     final glass = theme.useLiquidGlass
         ? TideLiquidGlass(
-            radius: size / 2,
+            radius: height / 2,
             preset: TideGlassPreset.island,
             child: content,
           )
@@ -84,7 +95,7 @@ class TideGlassIsland extends StatelessWidget {
               child: content,
             ),
           );
-    final surface = DecoratedBox(
+    final face = DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: radius,
         boxShadow: [
@@ -99,6 +110,15 @@ class TideGlassIsland extends StatelessWidget {
       ),
       child: glass,
     );
+    final surface = compact
+        ? Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: circular ? 4 : 0,
+              vertical: 4,
+            ),
+            child: face,
+          )
+        : face;
     final action = onPressed;
     if (action == null) return surface;
     final button = Semantics(
@@ -109,7 +129,9 @@ class TideGlassIsland extends StatelessWidget {
           onTap: action,
           borderRadius: radius,
           haptic: true,
-          scaleAmount: circular ? TidePressScale.compact : TidePressScale.row,
+          scaleAmount: circular || compact
+              ? TidePressScale.compact
+              : TidePressScale.row,
           recoil: recoil,
           repaintGlass: theme.useLiquidGlass,
           child: surface,

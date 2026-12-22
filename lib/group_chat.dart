@@ -25,9 +25,11 @@ class GroupMessage {
     this.id,
     this.attachment,
     this.sources = const [],
+    this.cardJson,
   });
 
   final int? id;
+  final String? cardJson;
   final GroupAttachment? attachment;
   final List<Map<String, String>> sources;
   final String? senderId;
@@ -65,22 +67,41 @@ bool isGroupStopRequest(String text) => RegExp(
   r'^(?:(?:请)?(?:大家|你们|所有人|全群)(?:都)?[，,\s]*)?(?:请)?(?:先)?(?:别说了|不要说了|别聊了|不要聊了|停止聊天|安静(?:一下)?|暂停(?:一下)?|都闭嘴)[。！!，,\s]*$',
 ).hasMatch(text.trim());
 
-// One serial chain. The request cap is only a safety net, not a turn rule.
+class GroupProactivePolicy {
+  const GroupProactivePolicy({
+    this.enabled = false,
+    this.minMinutes = 60,
+    this.maxMinutes = 90,
+  });
+
+  static const maxIntervalMinutes = 1440;
+  final bool enabled;
+  final int minMinutes, maxMinutes;
+
+  bool get isValid =>
+      minMinutes >= 1 &&
+      minMinutes <= maxMinutes &&
+      maxMinutes <= maxIntervalMinutes;
+
+  int nextDeadline(int now, int Function(int) randomIndex) =>
+      now +
+      Duration(
+        minutes: minMinutes + randomIndex(maxMinutes - minMinutes + 1),
+      ).inMilliseconds;
+}
+
+// Routing slots are per request; the store enforces the group-wide allowance.
 class GroupTurn {
-  static const safetyRequestLimit = 24;
-  static const safetyTokenLimit = 160000;
-  static const safetyDuration = Duration(minutes: 3);
   static const outputReserve = 512;
 
-  GroupTurn(List<GroupMember> members, {required int budget})
-    : members = List.unmodifiable(members),
-      budget = budget.clamp(1, safetyRequestLimit);
+  GroupTurn(List<GroupMember> members, {this.budget})
+    : assert(budget == null || budget > 0),
+      members = List.unmodifiable(members);
 
   final List<GroupMember> members;
-  final int budget;
+  final int? budget;
   int _requests = 0;
   GroupMember? _current;
-  final _recentReplies = <String>[];
 
   GroupMember? first({
     String? target,
@@ -137,16 +158,16 @@ class GroupTurn {
   }
 
   void start(GroupMember speaker) {
-    if (_requests >= budget ||
+    if ((budget != null && _requests >= budget!) ||
         !members.any((member) => member.id == speaker.id) ||
         _current?.id == speaker.id) {
-      throw StateError('该轮发言者不在群内、试图交接给自己或超过安全预算');
+      throw StateError('该轮发言者不在群内、试图交接给自己或本轮不允许继续交接');
     }
     _requests++;
     _current = speaker;
   }
 
-  List<GroupMember> get candidates => _requests >= budget
+  List<GroupMember> get candidates => (budget != null && _requests >= budget!)
       ? const []
       : members.where((m) => m.id != _current?.id).toList();
 
@@ -171,7 +192,7 @@ class GroupTurn {
       'action': addressed
           ? '用户明确点名了你，请直接回应 reply_to_this 标记的消息；不要替别人回答或交接'
           : initial
-          ? '主动开启群聊话题'
+          ? '这次是你在群里主动发起话题，不是在回复一条新用户消息。参考最近的群聊自然开口；没有合适的话题、群里需要安静时，调用 choose_silence（scope: self），不要发送占位或解释。'
           : '接续当前上下文',
       'history': [
         for (final message in history)
@@ -261,7 +282,9 @@ class GroupTurn {
     return encode(kept.reversed);
   }
 
-  ({String text, GroupMember? next}) parse(String reply) {
+  ({String text, GroupMember? next, List<GroupMember> nextSpeakers}) parse(
+    String reply,
+  ) {
     final value = jsonDecode(reply);
     if (value is! Map || value['message'] is! String) {
       throw const FormatException('机器人未返回有效群聊消息');
@@ -270,22 +293,83 @@ class GroupTurn {
       value['message'] as String,
     ]).join('\n').trim();
     text = String.fromCharCodes(text.runes.take(2400));
-    final normalized = text.toLowerCase().replaceAll(
-      RegExp(r'[\s，。！？、,.!?]'),
-      '',
-    );
-    if (normalized.isEmpty || _recentReplies.contains(normalized)) {
-      return (text: '', next: null);
-    }
-    _recentReplies.add(normalized);
-    if (_recentReplies.length > 8) _recentReplies.removeAt(0);
-    final slot = value['next'];
     final options = candidates;
-    return (
-      text: text,
-      next: text.isNotEmpty && slot is int && slot > 0 && slot <= options.length
-          ? options[slot - 1]
-          : null,
-    );
+    final slot = value['next'];
+    final slots = <int>{
+      if (slot is int) slot,
+      if (slot is List && slot.every((entry) => entry is int))
+        ...slot.cast<int>(),
+    };
+    final next = [
+      if (text.isNotEmpty && !isGroupConversationEnding(text))
+        for (final slot in slots)
+          if (slot > 0 && slot <= options.length) options[slot - 1],
+    ];
+    return (text: text, next: next.firstOrNull, nextSpeakers: next);
+  }
+}
+
+/// Only recognize clear standalone endings, not quoted dialogue or a mention
+/// of a pause inside an otherwise normal message.
+bool isGroupConversationEnding(String text) =>
+    isGroupStopRequest(text) ||
+    RegExp(
+      r'^(?:那(?:我|我们)?(?:就)?|我(?:先|就)?|我们(?:就)?)?(?:不聊了|不聊啦|先不聊了|先聊到这(?:里|儿)?|聊到这(?:里|儿)?吧|到此为止吧|今天就聊到这(?:里|儿)?吧)[。！!～~，,\s]*$',
+    ).hasMatch(text.trim());
+
+class GroupRoundOutcome {
+  const GroupRoundOutcome({this.next = const [], this.stop = false});
+
+  final List<GroupMember> next;
+  final bool stop;
+}
+
+/// Only advance after every member has settled and delivery has completed.
+/// Outcomes are delivered in route order, even when requests finish out of order.
+Future<void> runGroupRounds<T>({
+  required List<GroupMember> first,
+  required bool Function() isCancelled,
+  required Future<List<Future<T> Function()>> Function(List<GroupMember>)
+  prepare,
+  required Future<GroupRoundOutcome> Function(GroupMember, T) deliver,
+  required void Function(GroupMember, Object) onError,
+  Future<bool> Function()? allowHandoff,
+}) async {
+  var round = first;
+  while (round.isNotEmpty && !isCancelled()) {
+    final requests = await prepare(round);
+    if (isCancelled()) return;
+    final settled = await Future.wait([
+      for (final run in requests)
+        () async {
+          try {
+            return (value: await run(), error: null);
+          } catch (error) {
+            return (value: null, error: error);
+          }
+        }(),
+    ]);
+    final next = <String, GroupMember>{};
+    var stop = false;
+    for (final (i, member) in round.indexed) {
+      if (isCancelled()) return;
+      final result = settled[i];
+      try {
+        if (result.error case final error?) {
+          onError(member, error);
+          continue;
+        }
+        final outcome = await deliver(member, result.value as T);
+        stop |= outcome.stop;
+        for (final target in outcome.next) {
+          next[target.id] = target;
+        }
+      } catch (error) {
+        if (!isCancelled()) onError(member, error);
+      }
+    }
+    if (stop || next.isEmpty || isCancelled()) return;
+    if (allowHandoff != null && !await allowHandoff()) return;
+    round = next.values.toList();
   }
 }

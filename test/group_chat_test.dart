@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -32,7 +33,7 @@ void main() {
   });
 
   test(
-    'handoff can revisit earlier speakers but cannot repeat the same line',
+    'handoff can revisit earlier speakers and repeat lines during games',
     () {
       final turn = GroupTurn([a, b, c, d], budget: 99)..start(a);
       expect(turn.parse('{"message":"小云呢？","next":2}').next, c);
@@ -43,7 +44,7 @@ void main() {
       turn.start(a);
       expect(turn.parse('{"message":"下一轮","next":3}').next, d);
       turn.start(d);
-      expect(turn.parse('{"message":"下一轮！","next":1}').text, isEmpty);
+      expect(turn.parse('{"message":"下一轮！","next":1}').next, a);
       final bounded = GroupTurn([a, b], budget: 2)
         ..start(a)
         ..start(b);
@@ -52,9 +53,9 @@ void main() {
     },
   );
 
-  test('silence, malformed or multi-target decisions cannot dispatch', () {
+  test('silence and malformed decisions cannot dispatch', () {
     final turn = GroupTurn([a, b, c], budget: 3)..start(a);
-    for (final slot in ['0', '3', '-1', '"1"', '[1,2]', 'null']) {
+    for (final slot in ['0', '3', '-1', '"1"', '[1,"2"]', 'null']) {
       expect(turn.parse('{"message":"你好","next":$slot}').next, isNull);
     }
     expect(turn.parse('{"message":"","next":1}').next, isNull);
@@ -67,6 +68,92 @@ void main() {
     expect(() => turn.parse('{"next":1}'), throwsFormatException);
     expect(() => turn.parse('not JSON'), throwsFormatException);
   });
+
+  test(
+    'multi-target routes deduplicate, exclude self, and stop on a clear ending',
+    () {
+      final turn = GroupTurn([a, b, c, d])..start(a);
+      expect(turn.parse('{"message":"一起接龙","next":[2,1,2,17]}').nextSpeakers, [
+        c,
+        b,
+      ]);
+      expect(
+        turn.parse('{"message":"我先不聊了。","next":[1,2]}').nextSpeakers,
+        isEmpty,
+      );
+      expect(turn.parse('{"message":"他说不聊了，你接着说","next":2}').next, c);
+    },
+  );
+
+  test(
+    'rounds wait for all responses, even failures, before routing',
+    () async {
+      final slow = Completer<String>();
+      final fast = Completer<String>();
+      final broken = Completer<String>();
+      final started = <String>[];
+      final delivered = <String>[];
+      final errors = <String>[];
+      final running = runGroupRounds<String>(
+        first: [a, b, c],
+        isCancelled: () => false,
+        prepare: (round) async => [
+          for (final member in round)
+            () {
+              started.add(member.id);
+              return switch (member.id) {
+                'a' => slow.future,
+                'b' => fast.future,
+                'c' => broken.future,
+                _ => Future.value('finished'),
+              };
+            },
+        ],
+        deliver: (member, reply) async {
+          delivered.add(member.id);
+          return GroupRoundOutcome(next: member.id == 'd' ? [] : [d]);
+        },
+        onError: (member, _) => errors.add(member.id),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(started, ['a', 'b', 'c']);
+      fast.complete('fast');
+      slow.complete('slow');
+      await Future<void>.delayed(Duration.zero);
+      expect(started, ['a', 'b', 'c']);
+      broken.completeError(TimeoutException('timeout'));
+      await running;
+      expect(started, ['a', 'b', 'c', 'd']);
+      expect(delivered, ['a', 'b', 'd']);
+      expect(errors, ['c']);
+    },
+  );
+
+  test(
+    'routing has no round cap; model stop and user cancellation halt it',
+    () async {
+      for (final cancelInstead in [false, true]) {
+        var count = 0;
+        var cancelled = false;
+        await runGroupRounds<int>(
+          first: [a],
+          isCancelled: () => cancelled,
+          prepare: (round) async => [
+            for (final _ in round) () async => ++count,
+          ],
+          deliver: (member, sequence) async {
+            cancelled = sequence == 64 && cancelInstead;
+            return GroupRoundOutcome(
+              stop: sequence == 64 && !cancelInstead,
+              next: [member == a ? b : a],
+            );
+          },
+          onError: (_, error) => fail('$error'),
+        );
+        expect(count, 64);
+      }
+    },
+  );
 
   test(
     'isolated task keeps identities without imposing a fixed message count',

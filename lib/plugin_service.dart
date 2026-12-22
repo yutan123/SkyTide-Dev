@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+import 'chat_plugin_card_data.dart';
 import 'group_chat.dart';
 import 'group_chat_store.dart';
 import 'platform_editor.dart';
@@ -37,6 +39,7 @@ import 'package:http/http.dart' as http;
 
 import 'app_log_service.dart';
 import 'plugin_contract.dart';
+import 'plugin_composer_action.dart';
 import 'plugin_message_action.dart';
 import 'plugin_chat_session.dart';
 import 'plugin_chat_host.dart';
@@ -57,9 +60,16 @@ class _PluginGroupScope {
   final int groupId;
   final String? actorId;
   final Future<void> Function() check;
-  final token = List.generate(24, (_) =>
-      Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+  final token = List.generate(
+    24,
+    (_) => Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0'),
+  ).join();
 }
+
+typedef PluginComposerButton = ({
+  TidePluginPackage pack,
+  PluginComposerAction action,
+});
 
 class PluginService {
   PluginService._() {
@@ -269,6 +279,7 @@ class PluginService {
   final _waits = <String, PluginWaits>{};
   final _ai = <String, PluginAI>{};
   void _closeExtensions(String id) {
+    _composerRevision.value++;
     _deviceActions.remove(id);
     _fileTransfers.remove(id)?.close();
     _networks.remove(id)?.close();
@@ -520,6 +531,19 @@ class PluginService {
           pack.manifest['messageActions'],
         ).map((action) => action.id).toList(),
       );
+      for (final surface in PluginComposerSurface.values) {
+        final actions = PluginComposerAction.parse(
+          pack.manifest[surface.field],
+          surface,
+        );
+        if (actions.isNotEmpty) {
+          await runtime.call(
+            'validateComposerActions',
+            surface.kind,
+            actions.map((action) => action.id).toList(),
+          );
+        }
+      }
       await runtime.call('event', 'activate', {});
       operation?.check();
       final specs = PluginWorkerPolicy.validate(pack.manifest['workers']);
@@ -556,6 +580,7 @@ class PluginService {
         throw runtime.closeError ?? StateError('插件在启动时停止运行');
       }
       _running[pack.id] = runtime;
+      _composerRevision.value++;
       _recovery.started(pack.id);
       if (errors.remove(pack.id) != null) _runtimeChanges.add(pack.id);
       _configSnapshots[pack.id] = jsonEncode(config);
@@ -637,6 +662,7 @@ class PluginService {
     final wasEnabled = previous['enabled'] == 1;
     var stoppedPrevious = false;
     _updating.add(id);
+    _composerRevision.value++;
     try {
       await system.installZip(
         zipPath,
@@ -685,6 +711,7 @@ class PluginService {
       Error.throwWithStackTrace(error, stack);
     } finally {
       _updating.remove(id);
+      _composerRevision.value++;
     }
   });
 
@@ -735,6 +762,7 @@ class PluginService {
       'plugin_disabled_bots_$pluginId',
       jsonEncode(ids.toList()..sort()),
     );
+    _composerRevision.value++;
     for (final session in _chatSessions.values.toList()) {
       if (session.pluginId == pluginId && ids.contains(session.botId))
         session.cancel();
@@ -801,6 +829,148 @@ class PluginService {
     return result;
   }
 
+  final _composerRevision = ValueNotifier<int>(0);
+  ValueListenable<int> get composerRevision => _composerRevision;
+
+  PluginComposerSurface _composerSurface(PluginComposerTarget target) {
+    if ((target.botId == null) == (target.groupId == null) ||
+        target.botId == '') {
+      throw ArgumentError('无效的聊天室目标');
+    }
+    return target.groupId == null
+        ? PluginComposerSurface.privateChat
+        : PluginComposerSurface.groupChat;
+  }
+
+  bool _composerAvailable(TidePluginPackage pack) =>
+      identical(_packages[pack.id], pack) &&
+      !_updating.contains(pack.id) &&
+      !_stopping.contains(pack.id) &&
+      _running[pack.id]?.closed == false;
+
+  Future<bool> _composerAllowed(
+    TidePluginPackage pack,
+    PluginComposerTarget target,
+  ) async {
+    if (target.botId case final botId?) return allowsBot(pack.id, botId);
+    final group = await GroupChatStore.instance.get(target.groupId!);
+    if (group == null || group.disabled) return false;
+    final disabled = await disabledBots(pack.id);
+    return !group.memberIds.any(disabled.contains);
+  }
+
+  Future<List<PluginComposerButton>> composerActions(
+    PluginComposerTarget target, {
+    bool initializeRuntime = false,
+  }) async {
+    final surface = _composerSurface(target);
+    if (initializeRuntime) await initialize();
+    final buttons = <PluginComposerButton>[];
+    for (final pack in _orderedPackages()) {
+      try {
+        if (!_composerAvailable(pack) ||
+            !(pack.manifest['requiredCapabilities'] as List? ?? []).contains(
+              surface.capability,
+            ))
+          continue;
+        final actions = PluginComposerAction.parse(
+          pack.manifest[surface.field],
+          surface,
+        );
+        if (actions.isEmpty ||
+            !await _composerAllowed(pack, target) ||
+            !_composerAvailable(pack))
+          continue;
+        buttons.addAll(actions.map((action) => (pack: pack, action: action)));
+      } catch (error) {
+        _log(pack.id, '加载聊天工具栏操作失败：$error');
+      }
+    }
+    return buttons;
+  }
+
+  Future<String?> runComposerAction(
+    PluginComposerButton button,
+    PluginComposerTarget target,
+  ) async {
+    final surface = _composerSurface(target);
+    final pack = button.pack;
+    final action = button.action;
+    final runtime = _running[pack.id];
+    Future<void> check() async {
+      if (runtime == null ||
+          !_composerAvailable(pack) ||
+          !identical(_running[pack.id], runtime) ||
+          !await _composerAllowed(pack, target)) {
+        throw StateError('插件操作已失效');
+      }
+      await _assertCurrent(pack);
+      if (!_composerAvailable(pack) || !identical(_running[pack.id], runtime)) {
+        throw StateError('插件操作已失效');
+      }
+    }
+
+    if (!(pack.manifest['requiredCapabilities'] as List? ?? []).contains(
+          surface.capability,
+        ) ||
+        !PluginComposerAction.parse(
+          pack.manifest[surface.field],
+          surface,
+        ).any((item) => item.id == action.id)) {
+      throw StateError('插件未声明此聊天工具栏操作');
+    }
+
+    PluginChatSession? session;
+    _PluginGroupScope? scope;
+    try {
+      await check();
+      if (target.botId case final botId?) {
+        session = PluginChatSession(
+          host: const AppPluginChatHost(),
+          pluginId: pack.id,
+          botId: botId,
+          assertCurrent: check,
+        );
+        _chatSessions[session.token] = session;
+      } else {
+        late final _PluginGroupScope active;
+        active = _PluginGroupScope(pack.id, target.groupId!, null, () async {
+          await check();
+          if (!identical(_groupScopes[active.token], active)) {
+            throw StateError('群聊调用已结束');
+          }
+        });
+        scope = active;
+        _groupScopes[active.token] = active;
+      }
+      final result = await runtime!.call('composerAction', action.id, {
+        'conversationKind': surface.kind,
+        'conversationId': target.botId ?? 'group:${target.groupId}',
+        'contextToken': session?.token ?? scope!.token,
+      });
+      await check();
+      if (result == null) return null;
+      if (result is! String || result.length > 256) {
+        throw StateError('插件操作提示无效');
+      }
+      return result;
+    } catch (error) {
+      _log(pack.id, '聊天工具栏操作 ${action.id} 失败：$error');
+      rethrow;
+    } finally {
+      if (scope != null) _groupScopes.remove(scope.token);
+      if (session != null) {
+        _chatSessions.remove(session.token);
+        session.cancel();
+        unawaited(
+          session.close().catchError((Object error) {
+            _log(pack.id, '聊天工具栏操作清理：$error');
+          }),
+        );
+      }
+    }
+  }
+
   static String toolName(String id, String name) =>
       'tp_${sha256.convert(utf8.encode(id)).toString().substring(0, 16)}_$name';
 
@@ -809,7 +979,10 @@ class PluginService {
   bool _groupTools(TidePluginPackage pack) =>
       (pack.manifest['permissions'] as List? ?? []).contains('group.tools');
 
-  Future<List<Map<String, dynamic>>> schemas({String? botId, int? groupId}) async {
+  Future<List<Map<String, dynamic>>> schemas({
+    String? botId,
+    int? groupId,
+  }) async {
     await initialize();
     return [
       for (final pack in _packages.values)
@@ -839,10 +1012,16 @@ class PluginService {
     for (final pack in _orderedPackages()) {
       for (final tool in pack.manifest['tools'] as List? ?? []) {
         if (toolName(pack.id, tool['name'] as String) != name) continue;
-        if (groupId != null && (!_groupTools(pack) ||
-            botId == null ||
-            (await GroupChatStore.instance.get(groupId))?.memberIds.contains(botId) != true)) {
-          return {'result': {'ok': false, 'error': '此插件未获群聊工具权限或机器人不在群中'}};
+        if (groupId != null &&
+            (!_groupTools(pack) ||
+                botId == null ||
+                (await GroupChatStore.instance.get(
+                      groupId,
+                    ))?.memberIds.contains(botId) !=
+                    true)) {
+          return {
+            'result': {'ok': false, 'error': '此插件未获群聊工具权限或机器人不在群中'},
+          };
         }
         if (!await allowsBot(pack.id, botId))
           return {
@@ -859,12 +1038,12 @@ class PluginService {
                 assertCurrent: () => _assertBotAllowed(pack, botId),
               );
         if (session != null) _chatSessions[session.token] = session;
-        final groupScope = groupId == null ? null : _PluginGroupScope(
-          pack.id, groupId, botId, () async {
-            await groupCheck?.call();
-            await _assertBotAllowed(pack, botId!);
-          },
-        );
+        final groupScope = groupId == null
+            ? null
+            : _PluginGroupScope(pack.id, groupId, botId, () async {
+                await groupCheck?.call();
+                await _assertBotAllowed(pack, botId!);
+              });
         if (groupScope != null) _groupScopes[groupScope.token] = groupScope;
         try {
           final checked = PluginContract.values(
@@ -913,6 +1092,7 @@ class PluginService {
     'senderName': message.senderName,
     'role': message.isUser ? 'user' : 'assistant',
     'text': message.text,
+    if (message.cardJson case final card?) 'card': jsonDecode(card),
     'timestamp': message.time,
     if (message.attachment case final media?)
       'attachment': {'kind': media.kind, 'name': media.name},
@@ -925,7 +1105,8 @@ class PluginService {
     if (group == null) return;
     for (final pack in _orderedPackages()) {
       if (!(pack.manifest['hooks'] as List? ?? []).contains('group.message') ||
-          !(pack.manifest['permissions'] as List? ?? []).contains('group.read')) continue;
+          !(pack.manifest['permissions'] as List? ?? []).contains('group.read'))
+        continue;
       Future<bool> allowed() async {
         final sender = message.senderId;
         if (sender != null) return allowsBot(pack.id, sender);
@@ -934,6 +1115,7 @@ class PluginService {
         }
         return false;
       }
+
       if (!await allowed()) continue;
       final runtime = _running[pack.id];
       if (runtime == null || runtime.closed) continue;
@@ -1063,61 +1245,81 @@ class PluginService {
       return const [];
     }
     final results = await Future.wait(
-      _orderedPackages().where((pack) {
-        return (pack.manifest['hooks'] as List? ?? []).contains('chat.reply.footer') &&
-            (pack.manifest['permissions'] as List? ?? []).contains('chat.reply.footer');
-      }).map((pack) async {
-        final id = pack.id;
-        final runtime = _running[id];
-        if (runtime == null || runtime.closed) return null;
-        final session = PluginChatSession(
-          host: const AppPluginChatHost(),
-          pluginId: id,
-          botId: botId,
-          assertCurrent: () async {
-            await _assertBotAllowed(pack, botId);
-            cancellationToken?.throwIfCancelled();
-          },
-        );
-        _chatSessions[session.token] = session;
-        _activeReplyUsage[session.token] = usage;
-        try {
-          if (!await allowsBot(id, botId)) return null;
-          await session.check();
-          void Function()? cancel;
-          final result = await runtime.call('event', 'chat.reply.footer', {
-            '__tideEvent': true,
-            'contextToken': session.token,
-            'payload': {'botId': botId, 'replyId': roundId},
-          }, onCancel: (callback) {
-            cancel = callback;
-            cancellationToken?.addOnCancel(callback);
-            return () => cancellationToken?.removeOnCancel(callback);
-          }).timeout(const Duration(seconds: 2), onTimeout: () {
-            cancel?.call();
-            return null;
-          });
-          await session.check();
-          final card = ReplyFooterCard.parse(
-            result,
-            sourceId: pack.id,
-            sourceVersion: pack.version,
-          );
-          if (card != null) return card.json;
-          final text = ReplyDisplayMetadata.normalizeFooter(result);
-          return text == null ? null : ReplyDisplayMetadata.encodeFooter(text);
-        } catch (error) {
-          _log(id, 'chat.reply.footer：$error');
-          return null;
-        } finally {
-          _activeReplyUsage.remove(session.token);
-          _chatSessions.remove(session.token);
-          session.cancel();
-          unawaited(session.close().catchError((Object error) {
-            _log(id, 'chat.reply.footer 清理：$error');
-          }));
-        }
-      }),
+      _orderedPackages()
+          .where((pack) {
+            return (pack.manifest['hooks'] as List? ?? []).contains(
+                  'chat.reply.footer',
+                ) &&
+                (pack.manifest['permissions'] as List? ?? []).contains(
+                  'chat.reply.footer',
+                );
+          })
+          .map((pack) async {
+            final id = pack.id;
+            final runtime = _running[id];
+            if (runtime == null || runtime.closed) return null;
+            final session = PluginChatSession(
+              host: const AppPluginChatHost(),
+              pluginId: id,
+              botId: botId,
+              assertCurrent: () async {
+                await _assertBotAllowed(pack, botId);
+                cancellationToken?.throwIfCancelled();
+              },
+            );
+            _chatSessions[session.token] = session;
+            _activeReplyUsage[session.token] = usage;
+            try {
+              if (!await allowsBot(id, botId)) return null;
+              await session.check();
+              void Function()? cancel;
+              final result = await runtime
+                  .call(
+                    'event',
+                    'chat.reply.footer',
+                    {
+                      '__tideEvent': true,
+                      'contextToken': session.token,
+                      'payload': {'botId': botId, 'replyId': roundId},
+                    },
+                    onCancel: (callback) {
+                      cancel = callback;
+                      cancellationToken?.addOnCancel(callback);
+                      return () => cancellationToken?.removeOnCancel(callback);
+                    },
+                  )
+                  .timeout(
+                    const Duration(seconds: 2),
+                    onTimeout: () {
+                      cancel?.call();
+                      return null;
+                    },
+                  );
+              await session.check();
+              final card = ReplyFooterCard.parse(
+                result,
+                sourceId: pack.id,
+                sourceVersion: pack.version,
+              );
+              if (card != null) return card.json;
+              final text = ReplyDisplayMetadata.normalizeFooter(result);
+              return text == null
+                  ? null
+                  : ReplyDisplayMetadata.encodeFooter(text);
+            } catch (error) {
+              _log(id, 'chat.reply.footer：$error');
+              return null;
+            } finally {
+              _activeReplyUsage.remove(session.token);
+              _chatSessions.remove(session.token);
+              session.cancel();
+              unawaited(
+                session.close().catchError((Object error) {
+                  _log(id, 'chat.reply.footer 清理：$error');
+                }),
+              );
+            }
+          }),
     );
     cancellationToken?.throwIfCancelled();
     return results.nonNulls.toList();
@@ -1168,10 +1370,15 @@ class PluginService {
     final persistent = <String>[];
     final once = <String>[];
     for (final pack in _orderedPackages()) {
-      if (!(pack.manifest['permissions'] as List? ?? []).contains('context.inject') ||
-          !await allowsBot(pack.id, botId)) continue;
+      if (!(pack.manifest['permissions'] as List? ?? []).contains(
+            'context.inject',
+          ) ||
+          !await allowsBot(pack.id, botId))
+        continue;
       await PluginCoordinator.locked('lifecycle', () async {
-        if (!identical(_packages[pack.id], pack) || !await allowsBot(pack.id, botId)) return;
+        if (!identical(_packages[pack.id], pack) ||
+            !await allowsBot(pack.id, botId))
+          return;
         final data = await _readPrompts(pack.id);
         final entry = data[botId] as Map?;
         if (entry == null) return;
@@ -1181,7 +1388,10 @@ class PluginService {
         if (entry['once'] case final String prompt) {
           entry.remove('once');
           if (entry.isEmpty) data.remove(botId);
-          await _secure.write(key: _promptKey(pack.id), value: jsonEncode(data));
+          await _secure.write(
+            key: _promptKey(pack.id),
+            value: jsonEncode(data),
+          );
           once.add('[插件 ${pack.id} 的本轮指令]\n$prompt');
         }
       });
@@ -1192,7 +1402,11 @@ class PluginService {
   final _generatingBots = <String, String>{};
 
   Future<void> _generatePluginReply(
-    TidePluginPackage pack, String botId, String id, String prompt, String context,
+    TidePluginPackage pack,
+    String botId,
+    String id,
+    String prompt,
+    String context,
   ) async {
     const host = AppPluginChatHost();
     try {
@@ -1201,7 +1415,8 @@ class PluginService {
         await _assertBotAllowed(pack, botId);
         final result = await AIManager().sendMessage(
           botId: botId,
-          text: '[插件 ${pack.id} 的主动回复任务]\n$prompt'
+          text:
+              '[插件 ${pack.id} 的主动回复任务]\n$prompt'
               '${context.isEmpty ? '' : '\n\n[参考资料]\n$context'}',
           task: AIRequestTask.pluginReply,
           persistResponse: false,
@@ -1643,26 +1858,53 @@ class PluginService {
       }
       switch (method) {
         case 'group.context':
-          return {'conversationId': group.scopedId, 'name': group.name,
-            'memberIds': group.memberIds, 'actorId': scope.actorId};
+          return {
+            'conversationId': group.scopedId,
+            'name': group.name,
+            'memberIds': group.memberIds,
+            'actorId': scope.actorId,
+          };
         case 'group.getRecentMessages':
-          if (!permissions.contains('group.read')) throw StateError('未声明 group.read 权限');
+          if (!permissions.contains('group.read'))
+            throw StateError('未声明 group.read 权限');
           final limit = args['limit'] ?? 20;
-          if (limit is! int || limit < 1 || limit > 100) throw const FormatException('limit 必须为 1～100 的整数');
-          return (await store.history(group.id, limit: limit)).map(_groupMessage).toList();
+          if (limit is! int || limit < 1 || limit > 100)
+            throw const FormatException('limit 必须为 1～100 的整数');
+          return (await store.history(
+            group.id,
+            limit: limit,
+          )).map(_groupMessage).toList();
         case 'group.sendText':
+        case 'group.sendCard':
           final actor = scope.actorId;
           if (actor == null || !permissions.contains('group.send')) {
             throw StateError('发送消息需要群聊工具上下文和 group.send 权限');
           }
-          final text = PluginMediaContract.text(args['text'], 'text', 16000, required: true);
+          final card = method == 'group.sendCard'
+              ? encodePluginMessageCard(args)
+              : null;
+          final text = card == null
+              ? PluginMediaContract.text(
+                  args['text'],
+                  'text',
+                  16000,
+                  required: true,
+                )
+              : (jsonDecode(card) as Map)['title'] as String;
           final bot = await DBManager().getBotById(actor);
           await scope.check();
-          if (!identical(_groupScopes[scope.token], scope)) throw StateError('群聊调用已结束');
-          final id = await store.append(group.id, GroupMessage(
-             actor, bot?['name']?.toString() ?? '机器人', text,
-             DateTime.now().millisecondsSinceEpoch,
-          ));
+          if (!identical(_groupScopes[scope.token], scope))
+            throw StateError('群聊调用已结束');
+          final id = await store.append(
+            group.id,
+            GroupMessage(
+              actor,
+              bot?['name']?.toString() ?? '机器人',
+              text,
+              DateTime.now().millisecondsSinceEpoch,
+              cardJson: card,
+            ),
+          );
           return {'id': 'group-message:$id', 'conversationId': group.scopedId};
         default:
           throw StateError('未知群聊 API');
@@ -1872,10 +2114,15 @@ class PluginService {
         await session.check();
         final messageId = args['messageId'];
         if (messageId == null) return _activeReplyUsage[session.token];
-        if (messageId is! String || messageId.isEmpty || messageId.length > 280) {
+        if (messageId is! String ||
+            messageId.isEmpty ||
+            messageId.length > 280) {
           throw const FormatException('messageId 无效');
         }
-        final result = await DBManager().getMessageReplyUsage(session.botId, messageId);
+        final result = await DBManager().getMessageReplyUsage(
+          session.botId,
+          messageId,
+        );
         await session.check();
         return result;
       }
@@ -1969,7 +2216,9 @@ class PluginService {
     }
     final scopedStorage = method.startsWith('botStorage.');
     if (scopedStorage || method.startsWith('storage.')) {
-      final session = scopedStorage ? _chatSessions[args['contextToken']] : null;
+      final session = scopedStorage
+          ? _chatSessions[args['contextToken']]
+          : null;
       if (scopedStorage && (session == null || session.pluginId != pack.id)) {
         throw StateError('机器人存储需要有效的会话上下文');
       }
@@ -1995,8 +2244,11 @@ class PluginService {
           final data = raw == null
               ? <String, dynamic>{}
               : Map<String, dynamic>.from(jsonDecode(raw) as Map);
-          final target = session == null ? data :
-              Map<String, dynamic>.from(data[session.botId] as Map? ?? const {});
+          final target = session == null
+              ? data
+              : Map<String, dynamic>.from(
+                  data[session.botId] as Map? ?? const {},
+                );
           if (verb == 'get') return target[key];
           if (verb == 'compareAndSet') {
             if (jsonEncode(target[key]) != jsonEncode(args['expected']))
@@ -2084,37 +2336,73 @@ class PluginService {
         return null;
       });
     }
-    if (method == 'context.setPrompt' || method == 'context.clearPrompt' ||
+    if (method == 'context.setPrompt' ||
+        method == 'context.clearPrompt' ||
         method == 'background.requestReply') {
       final generate = method == 'background.requestReply';
       final permission = generate ? 'background.generate' : 'context.inject';
-      if (!permissions.contains(permission)) throw StateError('未声明 $permission 权限');
-      final botId = PluginMediaContract.text(args['botId'], 'botId', 256, required: true);
+      if (!permissions.contains(permission))
+        throw StateError('未声明 $permission 权限');
+      final botId = PluginMediaContract.text(
+        args['botId'],
+        'botId',
+        256,
+        required: true,
+      );
       const host = AppPluginChatHost();
       return host.locked('lifecycle', () async {
         await _assertBotAllowed(pack, botId);
         if (!await host.hasBot(botId)) throw StateError('会话已不存在');
         if (generate) {
-          final requestId = PluginMediaContract.text(args['requestId'], 'requestId', 128, required: true);
-          final prompt = PluginMediaContract.text(args['prompt'], 'prompt', 4000, required: true);
-          final context = PluginMediaContract.text(args['context'], 'context', 8000);
-          final id = 'plugin_reply_${sha256.convert(utf8.encode(jsonEncode([pack.id, botId, requestId])))}';
+          final requestId = PluginMediaContract.text(
+            args['requestId'],
+            'requestId',
+            128,
+            required: true,
+          );
+          final prompt = PluginMediaContract.text(
+            args['prompt'],
+            'prompt',
+            4000,
+            required: true,
+          );
+          final context = PluginMediaContract.text(
+            args['context'],
+            'context',
+            8000,
+          );
+          final id =
+              'plugin_reply_${sha256.convert(utf8.encode(jsonEncode([pack.id, botId, requestId])))}';
           if (await host.findMessage(id, botId) != null) {
             return {'messageId': id, 'status': 'delivered', 'duplicate': true};
           }
           final running = _generatingBots[botId];
-          if (running == id) return {'messageId': id, 'status': 'accepted', 'duplicate': true};
-          if (running != null) return {'messageId': id, 'status': 'busy', 'duplicate': false};
+          if (running == id)
+            return {'messageId': id, 'status': 'accepted', 'duplicate': true};
+          if (running != null)
+            return {'messageId': id, 'status': 'busy', 'duplicate': false};
           _generatingBots[botId] = id;
-          unawaited(Zone.root.run(() => _generatePluginReply(pack, botId, id, prompt, context)));
+          unawaited(
+            Zone.root.run(
+              () => _generatePluginReply(pack, botId, id, prompt, context),
+            ),
+          );
           return {'messageId': id, 'status': 'accepted', 'duplicate': false};
         }
         final mode = args['mode'] ?? 'persistent';
-        if (mode != 'persistent' && mode != 'once') throw const FormatException('mode 无效');
+        if (mode != 'persistent' && mode != 'once')
+          throw const FormatException('mode 无效');
         final data = await _readPrompts(pack.id);
-        final entry = Map<String, dynamic>.from(data[botId] as Map? ?? const {});
+        final entry = Map<String, dynamic>.from(
+          data[botId] as Map? ?? const {},
+        );
         if (method == 'context.setPrompt') {
-          entry[mode as String] = PluginMediaContract.text(args['prompt'], 'prompt', 4000, required: true);
+          entry[mode as String] = PluginMediaContract.text(
+            args['prompt'],
+            'prompt',
+            4000,
+            required: true,
+          );
         } else {
           entry.remove(mode);
         }
@@ -2124,7 +2412,8 @@ class PluginService {
           data[botId] = entry;
         }
         final encoded = jsonEncode(data);
-        if (utf8.encode(encoded).length > 256 * 1024) throw StateError('插件提示词超过存储上限');
+        if (utf8.encode(encoded).length > 256 * 1024)
+          throw StateError('插件提示词超过存储上限');
         await _secure.write(key: _promptKey(pack.id), value: encoded);
         return null;
       });

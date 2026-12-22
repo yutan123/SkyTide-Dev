@@ -12,6 +12,18 @@ final class PluginMessageAction {
   static const maxResultLength = 8192;
   static final _id = RegExp(r'^[a-z][a-z0-9_]{0,39}$');
 
+  static bool validId(Object? id) =>
+      id is String && _id.matchAsPrefix(id)?.end == id.length;
+
+  static bool validLabel(Object? label) =>
+      label is String &&
+      label.trim() == label &&
+      label.isNotEmpty &&
+      label.runes.length <= 40 &&
+      !label.runes.any(
+        (r) => r < 32 || (r >= 127 && r <= 159) || r == 0x2028 || r == 0x2029,
+      );
+
   static List<PluginMessageAction> parse(Object? value) {
     if (value == null) return const [];
     if (value is! List || value.length > 16) {
@@ -25,18 +37,8 @@ final class PluginMessageAction {
     if (item is Map && item.length == 2) {
       final id = item['id'];
       final label = item['label'];
-      if (id is String &&
-          _id.hasMatch(id) &&
-          ids.add(id) &&
-          label is String &&
-          label.trim() == label &&
-          label.isNotEmpty &&
-          label.runes.length <= 40 &&
-          !label.runes.any(
-            (r) =>
-                r < 32 || (r >= 127 && r <= 159) || r == 0x2028 || r == 0x2029,
-          )) {
-        return PluginMessageAction(id, label);
+      if (validId(id) && validLabel(label) && ids.add(id as String)) {
+        return PluginMessageAction(id, label as String);
       }
     }
     throw const FormatException('messageActions 的 id 或 label 无效，或 id 重复');

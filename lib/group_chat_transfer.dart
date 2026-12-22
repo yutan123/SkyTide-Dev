@@ -1,3 +1,4 @@
+import 'chat_plugin_card_data.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -170,6 +171,15 @@ class GroupChatTransfer {
           }
           final body = row['body'] as String;
           final sender = row['sender_id'] as String?;
+          final encodedCard = row['card_json'];
+          String? cardJson;
+          if (encodedCard is String) {
+            final card = jsonDecode(encodedCard);
+            if (card is! Map<String, dynamic>) {
+              throw const FormatException('群聊卡片格式无效');
+            }
+            cardJson = encodePluginMessageCard(card);
+          }
           var attachment = GroupAttachment.decode(
             jsonDecode(row['attachment_json'] as String? ?? 'null'),
           );
@@ -196,6 +206,7 @@ class GroupChatTransfer {
               body,
             ).where((mention) => members.contains(mention.memberId)).toList(),
             attachment: attachment,
+            cardJson: cardJson,
             sources:
                 (jsonDecode(row['sources_json'] as String? ?? '[]') as List)
                     .map((source) => Map<String, String>.from(source as Map))

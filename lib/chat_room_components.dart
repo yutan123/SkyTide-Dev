@@ -1,3 +1,6 @@
+import 'telegram_theme_widgets.dart';
+import 'wechat_theme_widgets.dart';
+import 'qq_theme_widgets.dart';
 import 'package:flutter/material.dart';
 
 import 'android_selection_menu.dart';
@@ -276,8 +279,8 @@ class SkyTideComposerIsland extends StatelessWidget {
   final FocusNode? focusNode;
   final bool hasSendContent, showEmojiPanel, isRecording;
   final List<Widget> previews;
-  final void Function(BuildContext) onAddAttachment;
-  final VoidCallback onToggleEmoji, onSend;
+  final void Function(BuildContext)? onAddAttachment;
+  final VoidCallback? onToggleEmoji, onSend;
   final VoidCallback? onRecord;
 
   @override
@@ -316,7 +319,9 @@ class SkyTideComposerIsland extends StatelessWidget {
                 TidePopoverAnchor(
                   builder: (triggerContext) => IconButton(
                     tooltip: '图片和文件',
-                    onPressed: () => onAddAttachment(triggerContext),
+                    onPressed: onAddAttachment == null
+                        ? null
+                        : () => onAddAttachment!(triggerContext),
                     icon: Icon(
                       Icons.add_rounded,
                       size: 26,
@@ -557,6 +562,426 @@ class ChatFileBubble extends StatelessWidget {
                 ),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Theme-specific composer shared by rooms; callbacks own conversation I/O.
+class ConversationComposer extends StatelessWidget {
+  const ConversationComposer({
+    super.key,
+    required this.controller,
+    required this.focusNode,
+    required this.hasContent,
+    this.previews = const [],
+    this.onSend,
+    this.onAddAttachment,
+    this.onToggleEmoji,
+    this.onPickSource,
+    this.onRecord,
+    this.showEmojiPanel = false,
+    this.emojiPanelMounted = false,
+    this.isRecording = false,
+    this.recordSeconds = 0,
+  });
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final bool hasContent, showEmojiPanel, emojiPanelMounted, isRecording;
+  final int recordSeconds;
+  final List<Widget> previews;
+  final VoidCallback? onSend, onToggleEmoji, onRecord;
+  final void Function(BuildContext)? onAddAttachment;
+  final void Function(String)? onPickSource;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = TideTheme.of(context);
+    if (theme.isQq) return _qqInputBar(context);
+    if (theme.isWechat) return _wechatInputBar(context);
+    if (theme.isTelegram) return _telegramInputBar(context);
+    return SafeArea(
+      top: false,
+      minimum: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+      child: SkyTideComposerIsland(
+        controller: controller,
+        focusNode: focusNode,
+        hasSendContent: hasContent,
+        showEmojiPanel: showEmojiPanel,
+        isRecording: isRecording,
+        previews: previews,
+        onAddAttachment: onAddAttachment,
+        onToggleEmoji: onToggleEmoji,
+        onSend: onSend,
+        onRecord: onRecord,
+      ),
+    );
+  }
+
+  VoidCallback? _pick(String kind) =>
+      onPickSource == null ? null : () => onPickSource!(kind);
+  Widget _qqInputBar(BuildContext context) {
+    final theme = TideTheme.of(context);
+    Widget tool(
+      String kind,
+      String label,
+      VoidCallback? action, {
+      bool active = false,
+    }) => Expanded(
+      child: IconButton(
+        tooltip: label,
+        padding: const EdgeInsets.all(8),
+        constraints: const BoxConstraints(minWidth: 40, minHeight: 40),
+        style: IconButton.styleFrom(
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+        ),
+        onPressed: action,
+        icon: QqIcon(
+          kind: kind,
+          color: active
+              ? qqBlue
+              : (action == null ? theme.textFaint : theme.textStrong),
+          size: 23,
+        ),
+      ),
+    );
+    return QqFrostedBar(
+      child: tideAppearanceSurface(
+        context,
+        'chat.input',
+        SafeArea(
+          top: false,
+          bottom: !emojiPanelMounted,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 5, 12, 0),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ...previews,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 34),
+                        decoration: BoxDecoration(
+                          color: theme.surface,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: TextField(
+                          contextMenuBuilder: androidTextContextMenu,
+                          focusNode: focusNode,
+                          controller: controller,
+                          minLines: 1,
+                          maxLines: 4,
+                          style: TextStyle(
+                            color: theme.textStrong,
+                            fontSize: 16,
+                          ),
+                          decoration: InputDecoration(
+                            filled: false,
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            hintText: isRecording
+                                ? '正在录音 $recordSeconds 秒，再次点击结束'
+                                : '',
+                            hintStyle: TextStyle(
+                              fontSize: 12,
+                              color: theme.textWeak,
+                            ),
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: hasContent ? onSend : null,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: qqBlue,
+                        disabledBackgroundColor: qqBlue.withValues(alpha: .48),
+                        foregroundColor: Colors.white,
+                        disabledForegroundColor: Colors.white70,
+                        minimumSize: const Size(80, 34),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      child: const Text('发送'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Row(
+                  children: [
+                    tool(
+                      'mic',
+                      isRecording ? '结束录音' : '录音',
+                      onRecord,
+                      active: isRecording,
+                    ),
+                    tool('photo', '选择图片', _pick('img')),
+                    tool('camera', '拍照', _pick('camera')),
+                    tool('video', '上传视频', _pick('video')),
+                    tool('smile', '表情', onToggleEmoji, active: showEmojiPanel),
+                    tool('file', '上传文件', _pick('file')),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        material: 'frosted',
+      ),
+    );
+  }
+
+  Widget _wechatInputBar(BuildContext context) {
+    final theme = TideTheme.of(context);
+    return tideAppearanceSurface(
+      context,
+      'chat.input',
+      DecoratedBox(
+        decoration: BoxDecoration(
+          color:
+              tideAppearanceFill(context, 'chat.input') ?? theme.surfaceVariant,
+          border: Border(top: BorderSide(color: theme.divider, width: .5)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ...previews,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 40,
+                        minHeight: 40,
+                      ),
+                      tooltip: isRecording ? '结束录音' : '录音',
+                      onPressed: onRecord,
+                      icon: WechatIcon(
+                        kind: 'voice',
+                        size: 24,
+                        color: isRecording ? Colors.red : theme.textStrong,
+                      ),
+                    ),
+                    Expanded(
+                      child: Container(
+                        constraints: const BoxConstraints(minHeight: 32),
+                        decoration: BoxDecoration(
+                          color: theme.surface,
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: TextField(
+                          contextMenuBuilder: androidTextContextMenu,
+                          focusNode: focusNode,
+                          controller: controller,
+                          minLines: 1,
+                          maxLines: 4,
+                          textInputAction: TextInputAction.newline,
+                          style: TextStyle(
+                            fontSize: 15,
+                            color: theme.textStrong,
+                          ),
+                          decoration: InputDecoration(
+                            filled: false,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            hintText: isRecording
+                                ? '正在录音 $recordSeconds 秒，点击左侧结束'
+                                : '',
+                            hintStyle: TextStyle(
+                              fontSize: 12,
+                              color: theme.textWeak,
+                            ),
+                            border: InputBorder.none,
+                            isDense: true,
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 5,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      constraints: const BoxConstraints(
+                        minWidth: 40,
+                        minHeight: 40,
+                      ),
+                      tooltip: showEmojiPanel ? '收起表情' : '表情',
+                      onPressed: onToggleEmoji,
+                      icon: WechatIcon(
+                        kind: 'smile',
+                        size: 24,
+                        color: theme.textStrong,
+                      ),
+                    ),
+                    if (hasContent)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 3, right: 4),
+                        child: TextButton(
+                          onPressed: onSend,
+                          style: TextButton.styleFrom(
+                            backgroundColor: theme.primary,
+                            foregroundColor: Colors.white,
+                            minimumSize: const Size(52, 36),
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                          ),
+                          child: const Text('发送'),
+                        ),
+                      )
+                    else
+                      TidePopoverAnchor(
+                        builder: (triggerContext) => IconButton(
+                          visualDensity: VisualDensity.compact,
+                          constraints: const BoxConstraints(
+                            minWidth: 40,
+                            minHeight: 40,
+                          ),
+                          tooltip: '图片和文件',
+                          onPressed: onAddAttachment == null
+                              ? null
+                              : () => onAddAttachment!(triggerContext),
+                          icon: WechatIcon(
+                            kind: 'add',
+                            size: 24,
+                            color: theme.textStrong,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+      paintFill: false,
+    );
+  }
+
+  Widget _telegramInputBar(BuildContext context) {
+    final theme = TideTheme.of(context);
+    return SafeArea(
+      top: false,
+      bottom: !emojiPanelMounted,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 5, 8, 8),
+        child: TelegramGlass(
+          radius: 32,
+          child: tideAppearanceSurface(
+            context,
+            'chat.input',
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ...previews,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    IconButton(
+                      tooltip: showEmojiPanel ? '键盘' : '表情',
+                      icon: Icon(
+                        showEmojiPanel
+                            ? Icons.keyboard_outlined
+                            : Icons.sentiment_satisfied_alt_outlined,
+                        size: 27,
+                        color: theme.textWeak,
+                      ),
+                      onPressed: onToggleEmoji,
+                    ),
+                    Expanded(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxHeight: 136),
+                        child: TextField(
+                          controller: controller,
+                          focusNode: focusNode,
+                          contextMenuBuilder: androidTextContextMenu,
+                          minLines: 1,
+                          maxLines: 5,
+                          style: TextStyle(
+                            fontFamily: 'TideFont',
+                            fontSize: 16,
+                            color: theme.textStrong,
+                          ),
+                          decoration: InputDecoration(
+                            hintText: isRecording
+                                ? '录音中 $recordSeconds 秒…'
+                                : '输入消息',
+                            hintStyle: TextStyle(color: theme.textWeak),
+                            border: InputBorder.none,
+                            enabledBorder: InputBorder.none,
+                            focusedBorder: InputBorder.none,
+                            contentPadding: const EdgeInsets.symmetric(
+                              vertical: 13,
+                            ),
+                          ),
+                          onSubmitted: (_) => onSend?.call(),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '添加附件',
+                      onPressed: onAddAttachment == null
+                          ? null
+                          : () => onAddAttachment!(context),
+                      icon: Icon(
+                        Icons.attach_file_rounded,
+                        size: 27,
+                        color: theme.textWeak,
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.all(3),
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Material(
+                          color: telegramGreen,
+                          shape: const CircleBorder(),
+                          child: TideInkButton(
+                            customBorder: const CircleBorder(),
+                            onTap: hasContent ? onSend : onRecord,
+                            child: Icon(
+                              hasContent
+                                  ? Icons.arrow_upward_rounded
+                                  : (isRecording
+                                        ? Icons.stop_rounded
+                                        : Icons.mic_none_rounded),
+                              color: Colors.white,
+                              size: 28,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            material: 'frosted',
+            radius: BorderRadius.circular(32),
           ),
         ),
       ),

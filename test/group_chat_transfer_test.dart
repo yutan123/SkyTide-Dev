@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skytide/db.dart';
+import 'package:skytide/chat_plugin_card_data.dart';
 import 'package:skytide/group_chat.dart';
 import 'package:skytide/group_chat_store.dart';
 import 'package:skytide/group_chat_transfer.dart';
@@ -16,7 +17,7 @@ import 'support/sqlite_bridge.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
-    'group archives preserve media, mentions and sources without mixing scopes',
+    'group archives preserve media, mentions, cards and sources without mixing scopes',
     () async {
       SharedPreferences.setMockInitialValues({});
       final bridge = SqliteBridge();
@@ -60,13 +61,24 @@ void main() {
       final promptEntry = jsonEncode(GroupTurn.historyEntry(stored));
       expect(promptEntry, contains('"reference":$messageId'));
       expect(promptEntry, isNot(contains(attachment.path)));
+      final card = encodePluginMessageCard({
+        'title': '卡片',
+        'color': '#123456',
+        'body': '群聊卡片正文',
+      });
+      await store.append(
+        original.id,
+        GroupMessage(bot.id, bot.name, '卡片', 11, cardJson: card),
+      );
       final archive = await GroupChatTransfer(store).export(original.id);
       expect(archive.missingMedia, 0);
       expect(
         await GroupChatTransfer(store).import(target.id, archive.file.path),
-        1,
+        2,
       );
-      final restored = (await store.history(target.id)).single;
+      final restoredMessages = await store.history(target.id);
+      final restored = restoredMessages.first;
+      expect(restoredMessages.last.cardJson, card);
       expect(restored.id, isNot(messageId));
       expect(restored.text, body);
       expect(restored.mentions.single.memberId, bot.id);
@@ -76,7 +88,7 @@ void main() {
         await File(restored.attachment!.path).readAsString(),
         'example content',
       );
-      expect((await store.history(original.id)).single.id, messageId);
+      expect((await store.history(original.id)).first.id, messageId);
       await expectLater(
         db.importBotChat(bot.id, archive.file.path),
         throwsFormatException,
@@ -88,7 +100,7 @@ void main() {
         GroupChatTransfer(store).import(target.id, private.path),
         throwsFormatException,
       );
-      expect((await store.history(target.id)).single.id, restored.id);
+      expect((await store.history(target.id)).first.id, restored.id);
     },
   );
 }

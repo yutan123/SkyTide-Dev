@@ -1,6 +1,15 @@
 // SkyTide JavaScript SDK, API version 1.
 (() => {
   'use strict';
+  const composerActions = {private: new Map(), group: new Map()};
+  const registerComposerAction = (kind, id, handler) => {
+    const actions = composerActions[kind];
+    if (typeof id !== 'string' || !/^[a-z][a-z0-9_]{0,39}$/.test(id) ||
+        typeof handler !== 'function' || actions.has(id)) {
+      throw new Error('Invalid or duplicate composer action');
+    }
+    actions.set(id, handler);
+  };
   const messageActions = new Map();
   const tools = new Map(), workers = new Map(), commands = new Map(), events = new Map(), pending = new Map();
   let sequence = 0;
@@ -28,7 +37,7 @@
     failure.retryable = !!(detail && detail.tideError === 1 && detail.retryable);
     callback.reject(failure);
   };
-  const scoped = (token, conversationKind) => {
+  const scoped = (token, conversationKind, groupReadOnly = false) => {
     const call = (method, options = {}) => {
       if (!token) return Promise.reject(new Error('This API requires a tool invocation or scoped event context'));
       return rpc(method, {...options, contextToken: token});
@@ -36,7 +45,10 @@
     const group = Object.freeze({
       getContext: () => call('group.context'),
       getRecentMessages: (options = {}) => call('group.getRecentMessages', options),
-      sendText: options => call('group.sendText', options),
+      ...(!groupReadOnly && {
+        sendText: options => call('group.sendText', options),
+        sendCard: options => call('group.sendCard', options),
+      }),
     });
     if (conversationKind === 'group') return Object.freeze({conversationKind, group});
     return Object.freeze({
@@ -159,6 +171,8 @@
   globalThis.tide = Object.freeze({
     apiVersion: 1,
     sleep: ms => rpc('runtime.sleep', {ms}),
+    registerChatComposerAction: (id, handler) => registerComposerAction('private', id, handler),
+    registerGroupComposerAction: (id, handler) => registerComposerAction('group', id, handler),
     registerMessageAction: (id, handler) => {
       if (typeof id !== 'string' || typeof handler !== 'function' || messageActions.has(id)) throw new Error('Invalid or duplicate message action');
       messageActions.set(id, handler);
@@ -189,7 +203,7 @@
     platform: Object.freeze({
       execute: (operation, args = {}) => rpc('platform.execute', { operation, arguments: args }),
     }),
-    capabilities: Object.freeze(['chat.reply.intercept', 'chat.reply.footer', 'chat.reply.footer.card', 'chat.usage.read', 'chat.botData.read', 'chat.scheduleText', 'group.tools', 'group.read', 'group.send', 'chat.read', 'chat.send', 'chat.files', 'media.download', 'invocation.context', 'modules.commonjs', 'resources.read', 'ui.web', 'events.chat', 'tasks', 'notifications', 'network.transfer', 'media.requestHeaders', 'network.originPatterns', 'files', 'network.files', 'media.process', 'schema.nested', 'config.ui', 'storage.large', 'tasks.recurring', 'workers', 'runtime.sleep', 'database', 'database.vector', 'ai', 'commands', 'chat.messageActions', 'events.priority', 'network.sockets', 'network.websocket', 'network.stream', 'network.binary', 'network.endpoints', 'crypto', 'auth.pkce', 'auth.oauth', 'credentials', 'background.send', 'background.generate', 'context.inject', 'context.prompts', 'platform.editor']),
+    capabilities: Object.freeze(['chat.reply.intercept', 'chat.reply.footer', 'chat.reply.footer.card', 'chat.usage.read', 'chat.botData.read', 'chat.scheduleText', 'group.tools', 'group.read', 'group.send', 'chat.read', 'chat.send', 'chat.files', 'media.download', 'invocation.context', 'modules.commonjs', 'resources.read', 'ui.web', 'events.chat', 'tasks', 'notifications', 'network.transfer', 'media.requestHeaders', 'network.originPatterns', 'files', 'network.files', 'media.process', 'schema.nested', 'config.ui', 'storage.large', 'tasks.recurring', 'workers', 'runtime.sleep', 'database', 'database.vector', 'ai', 'commands', 'chat.messageActions', 'chat.composerActions', 'group.composerActions', 'events.priority', 'network.sockets', 'network.websocket', 'network.stream', 'network.binary', 'network.endpoints', 'crypto', 'auth.pkce', 'auth.oauth', 'credentials', 'background.send', 'background.generate', 'context.inject', 'context.prompts', 'platform.editor']),
     chat: Object.freeze({
       getContext: context => context.chat.getContext(),
       getBotInfo: context => context.chat.getBotInfo(),
@@ -305,6 +319,27 @@
   });
   globalThis.__tideDispatch = (id, kind, name, payload) => {
     Promise.resolve().then(async () => {
+      if (kind === 'validateComposerActions') {
+        const actions = name === 'group' ? composerActions.group : composerActions.private;
+        for (const id of payload) if (!actions.has(id)) throw new Error('Unregistered composer action: ' + id);
+        for (const id of actions.keys()) if (!payload.includes(id)) throw new Error('Undeclared composer action: ' + id);
+        return null;
+      }
+      if (kind === 'composerAction') {
+        const {conversationKind, conversationId, contextToken} = payload;
+        if ((conversationKind !== 'private' && conversationKind !== 'group') || !contextToken) {
+          throw new Error('Invalid composer action context');
+        }
+        const handler = composerActions[conversationKind].get(name);
+        if (!handler) throw new Error('Unregistered composer action: ' + name);
+        const result = await handler(
+          Object.freeze({id: name, conversationKind, conversationId}),
+          scoped(contextToken, conversationKind, true),
+        );
+        if (result == null) return null;
+        if (typeof result !== 'string' || result.length > 256) throw new Error('Invalid composer action result');
+        return result;
+      }
       if (kind === 'validateMessageActions') {
         for (const id of payload) if (!messageActions.has(id)) throw new Error('Unregistered message action: ' + id);
         for (const id of messageActions.keys()) if (!payload.includes(id)) throw new Error('Undeclared message action: ' + id);

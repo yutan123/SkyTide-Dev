@@ -15,6 +15,8 @@ class PluginContract {
   }
 
   static const capabilities = {
+    'chat.composerActions',
+    'group.composerActions',
     'network.sockets',
     'network.websocket',
     'network.stream',

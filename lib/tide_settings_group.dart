@@ -4,6 +4,32 @@ import 'theme.dart';
 import 'wallpaper_readability.dart';
 import 'ui_components.dart' show FrostCard;
 
+/// Rounded editor used on settings surfaces. Its opaque fill uses theme text.
+InputDecoration tideSettingsInputDecoration(
+  TideTheme theme, {
+  required String label,
+  Widget? icon,
+}) {
+  final border = OutlineInputBorder(
+    borderRadius: BorderRadius.circular(18),
+    borderSide: BorderSide(color: theme.border),
+  );
+  return InputDecoration(
+    isDense: true,
+    labelText: label,
+    labelStyle: TextStyle(color: theme.textWeak),
+    floatingLabelStyle: TextStyle(color: theme.textStrong),
+    prefixIcon: icon,
+    filled: true,
+    fillColor: theme.surfaceVariant,
+    enabledBorder: border,
+    focusedBorder: border.copyWith(
+      borderSide: BorderSide(color: theme.primary, width: 1.5),
+    ),
+    border: border,
+  );
+}
+
 /// Use one surface per section; a row can include dependent controls beneath it.
 class TideSettingsGroup extends StatelessWidget {
   const TideSettingsGroup({

@@ -10,6 +10,7 @@ import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
 
 import 'plugin_contract.dart';
+import 'plugin_composer_action.dart';
 import 'plugin_message_action.dart';
 import 'plugin_connections.dart';
 
@@ -300,6 +301,19 @@ class PluginArchive {
       PluginContract.schema(tool['parameters'] as Map);
     }
     PluginMessageAction.parse(m['messageActions']);
+    for (final surface in PluginComposerSurface.values) {
+      final actions = PluginComposerAction.parse(
+        m[surface.field],
+        surface,
+        hasFile: files.containsKey,
+      );
+      if (actions.isNotEmpty &&
+          !(m['requiredCapabilities'] as List? ?? []).contains(
+            surface.capability,
+          )) {
+        throw FormatException('${surface.field} 需要声明 ${surface.capability}');
+      }
+    }
     final commands = PluginEventPolicy.commands(m['commands']);
     if (m.containsKey('conflicts') && m['conflicts'] == null) {
       throw const FormatException('conflicts 必须是插件 ID 列表');
@@ -343,7 +357,8 @@ class PluginArchive {
         )) {
       throw const FormatException('permissions 包含不支持的权限');
     }
-    if (hooks.contains('group.message') && !permissions.contains('group.read')) {
+    if (hooks.contains('group.message') &&
+        !permissions.contains('group.read')) {
       throw const FormatException('group.message 需要 group.read 权限');
     }
     if (hooks.contains('chat.reply.before') &&

@@ -1562,29 +1562,6 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
     ],
   );
 
-  InputDecoration _roundInput(
-    TideTheme theme, {
-    required String label,
-    Widget? icon,
-  }) {
-    final border = OutlineInputBorder(
-      borderRadius: BorderRadius.circular(18),
-      borderSide: BorderSide(color: theme.border),
-    );
-    return InputDecoration(
-      isDense: true,
-      labelText: label,
-      prefixIcon: icon,
-      filled: true,
-      fillColor: theme.surfaceVariant,
-      enabledBorder: border,
-      focusedBorder: border.copyWith(
-        borderSide: BorderSide(color: theme.primary, width: 1.5),
-      ),
-      border: border,
-    );
-  }
-
   Widget _replyDelayRange(TideTheme theme) => Row(
     children: [
       Expanded(
@@ -1593,7 +1570,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
           controller: _replyDelayMinController,
           keyboardType: TextInputType.number,
           style: TextStyle(color: theme.textStrong, fontFamily: 'TideFont'),
-          decoration: _roundInput(theme, label: '最短（秒）'),
+          decoration: tideSettingsInputDecoration(theme, label: '最短（秒）'),
           onChanged: (value) {
             final n = int.tryParse(value);
             final max = int.tryParse(_replyDelayMaxController.text) ?? 2;
@@ -1617,7 +1594,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
           controller: _replyDelayMaxController,
           keyboardType: TextInputType.number,
           style: TextStyle(color: theme.textStrong, fontFamily: 'TideFont'),
-          decoration: _roundInput(theme, label: '最长（秒）'),
+          decoration: tideSettingsInputDecoration(theme, label: '最长（秒）'),
           onChanged: (value) {
             final n = int.tryParse(value);
             final min = int.tryParse(_replyDelayMinController.text) ?? 0;
@@ -1638,7 +1615,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
           controller: _proactiveMinController,
           keyboardType: TextInputType.number,
           style: TextStyle(color: theme.textStrong, fontFamily: 'TideFont'),
-          decoration: _roundInput(theme, label: '最短（分钟）'),
+          decoration: tideSettingsInputDecoration(theme, label: '最短（分钟）'),
           onChanged: (v) {
             final n = int.tryParse(v);
             if (n != null && n >= 1 && n <= _proactiveMax) {
@@ -1662,7 +1639,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
           controller: _proactiveMaxController,
           keyboardType: TextInputType.number,
           style: TextStyle(color: theme.textStrong, fontFamily: 'TideFont'),
-          decoration: _roundInput(theme, label: '最长（分钟）'),
+          decoration: tideSettingsInputDecoration(theme, label: '最长（分钟）'),
           onChanged: (v) {
             final n = int.tryParse(v);
             if (n != null && n >= _proactiveMin && n <= 1440) {
@@ -1691,7 +1668,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
     controller: _botPostsPerDayController,
     keyboardType: TextInputType.number,
     style: TextStyle(color: theme.textStrong, fontFamily: 'TideFont'),
-    decoration: _roundInput(
+    decoration: tideSettingsInputDecoration(
       theme,
       label: '每个机器人每天发布数量（1–10）',
       icon: Icon(Icons.dynamic_feed_rounded, color: theme.primary, size: 19),
@@ -1707,7 +1684,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
     controller: _streamSpeedController,
     keyboardType: TextInputType.number,
     style: TextStyle(color: theme.textStrong, fontFamily: 'TideFont'),
-    decoration: _roundInput(
+    decoration: tideSettingsInputDecoration(
       theme,
       label: '显示速度（1–100）',
       icon: Icon(Icons.speed_rounded, color: theme.primary, size: 19),
@@ -1960,7 +1937,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                                 fontFamily: 'TideFont',
                               ),
                               decoration:
-                                  _roundInput(
+                                  tideSettingsInputDecoration(
                                     theme,
                                     label: _searchKeyLabel(theme),
                                     icon: Icon(
@@ -2151,7 +2128,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                               color: theme.textStrong,
                               fontFamily: 'TideFont',
                             ),
-                            decoration: _roundInput(
+                            decoration: tideSettingsInputDecoration(
                               theme,
                               label: '随机语音回复概率（1–100）',
                               icon: Icon(
@@ -2197,7 +2174,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                                 color: theme.textStrong,
                                 fontFamily: 'TideFont',
                               ),
-                              decoration: _roundInput(
+                              decoration: tideSettingsInputDecoration(
                                 theme,
                                 label: '建议发送概率（1–100）',
                                 icon: Icon(
@@ -2362,7 +2339,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                                       controller:
                                           _botPostsImageChanceController,
                                       keyboardType: TextInputType.number,
-                                      decoration: _roundInput(
+                                      decoration: tideSettingsInputDecoration(
                                         theme,
                                         label: '带图概率（1–100）',
                                         icon: Icon(

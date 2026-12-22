@@ -8,6 +8,7 @@ import 'plugin_process_entry.dart' as plugin_process;
 import 'plugin_service.dart';
 import 'internet_reachability_monitor.dart';
 import 'proactive_reply_engine.dart';
+import 'group_proactive_service.dart';
 import 'native_background_coordinator.dart';
 import 'bot_vital_signs_service.dart';
 import 'built_in_skill_loader.dart';
@@ -905,6 +906,7 @@ class _SkyTideAppState extends State<SkyTideApp> with WidgetsBindingObserver {
     );
     unawaited(_startBackgroundServices());
     unawaited(DiaryService.instance.catchUp());
+    GroupProactiveService.instance.start();
   }
 
   @override
@@ -912,6 +914,7 @@ class _SkyTideAppState extends State<SkyTideApp> with WidgetsBindingObserver {
     unawaited(_appearanceChanges?.cancel());
     unawaited(_otaNetworkSubscription?.cancel());
     InternetReachabilityMonitor.instance.setForeground(false);
+    unawaited(GroupProactiveService.instance.stop());
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -923,6 +926,7 @@ class _SkyTideAppState extends State<SkyTideApp> with WidgetsBindingObserver {
       state == AppLifecycleState.resumed,
     );
     if (_servicesReady && state == AppLifecycleState.resumed) {
+      GroupProactiveService.instance.refresh();
       unawaited(OtaUpdate.checkOncePerDay());
       unawaited(DiaryService.instance.catchUp());
       unawaited(CognitionReviewService.instance.runDue());
