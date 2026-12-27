@@ -3,9 +3,12 @@ import 'wechat_theme_widgets.dart';
 import 'chat_shared_media.dart';
 import 'wallpaper_readability.dart';
 import 'telegram_theme_widgets.dart';
-import 'default_chat_background.dart';
+import 'telegram_attachment_sheet.dart';
+import 'chat_room_wallpaper.dart';
+import 'chat_background_page.dart';
 import 'chat_room_header.dart';
 import 'chat_room_components.dart';
+import 'chat_emoji_panel.dart';
 import 'chat_plugin_toolbar.dart';
 import 'chat_message_content_widgets.dart';
 import 'chat_look_widgets.dart';
@@ -40,6 +43,7 @@ import 'tide_appearance_surface.dart';
 import 'tide_glass_island.dart';
 import 'tide_settings_group.dart';
 import 'ui_components.dart';
+import 'conversation_list_card.dart';
 
 part 'ui_group_chat_room.dart';
 
@@ -663,6 +667,17 @@ class _GroupSettingsPageState extends State<_GroupSettingsPage> {
               ),
               onTap: _working ? null : _editMembers,
             ),
+            const Divider(height: 1, indent: 16, endIndent: 16),
+            ListTile(
+              title: const Text('聊天背景图'),
+              trailing: const Icon(Icons.chevron_right_rounded, size: 20),
+              onTap: _working
+                  ? null
+                  : () => Navigator.push<void>(
+                      context,
+                      _route(ChatBackgroundPage(groupId: widget.group.id)),
+                    ),
+            ),
           ]),
           _section('发言设置', [
             Column(
@@ -839,22 +854,38 @@ class _GroupMembersPageState extends State<_GroupMembersPage> {
         : GroupMember.fromBot(data);
     final canAct = !_working && (!joined || _ids.length > 1);
     final disabled = isBotDisabled(data?['is_disabled']);
-    return ListTile(
+    return Padding(
       key: ValueKey('group-member:$id'),
-      leading: SkyTideAvatar(name: member.name, path: member.avatar, size: 40),
-      title: Text(member.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: disabled ? const Text('已禁用') : null,
-      trailing: Semantics(
-        label: '${joined ? '踢出' : '邀请'} ${member.name}',
-        button: true,
-        child: TextButton(
-          onPressed: canAct ? () => _change(id, invite: !joined) : null,
-          style: TextButton.styleFrom(
-            foregroundColor: joined
-                ? Theme.of(context).colorScheme.error
-                : TideTheme.of(context).primary,
+      padding: const EdgeInsets.only(bottom: 10),
+      child: ConversationListCard(
+        bot: {
+          'name': member.name,
+          'avatar': member.avatar,
+          'is_disabled': disabled,
+          'preview': '已禁用',
+        },
+        showPreview: disabled,
+        trailing: Padding(
+          padding: const EdgeInsets.only(left: 8),
+          child: Semantics(
+            label: '${joined ? '踢出' : '邀请'} ${member.name}',
+            button: true,
+            child: TideGlassIsland(
+              compact: true,
+              accent: joined
+                  ? Theme.of(context).colorScheme.error
+                  : TideTheme.of(context).primary,
+              onPressed: canAct ? () => _change(id, invite: !joined) : null,
+              child: Text(
+                joined ? '踢出' : '邀请',
+                style: TextStyle(
+                  fontFamily: 'TideFont',
+                  fontWeight: FontWeight.w600,
+                  color: canAct ? null : TideTheme.of(context).textFaint,
+                ),
+              ),
+            ),
           ),
-          child: Text(joined ? '踢出' : '邀请'),
         ),
       ),
     );
@@ -889,16 +920,7 @@ class _GroupMembersPageState extends State<_GroupMembersPage> {
           padding: EdgeInsets.fromLTRB(16, inset + 4, 16, 32),
           children: [
             _section('已加入的机器人'),
-            TideMaterialCard(
-              child: Column(
-                children: [
-                  for (var i = 0; i < _ids.length; i++) ...[
-                    if (i != 0) const Divider(height: 1, indent: 72),
-                    _member(_ids[i], bots[_ids[i]], joined: true),
-                  ],
-                ],
-              ),
-            ),
+            for (final id in _ids) _member(id, bots[id], joined: true),
             if (_ids.length <= 1)
               Padding(
                 padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
@@ -912,22 +934,11 @@ class _GroupMembersPageState extends State<_GroupMembersPage> {
                 ),
               ),
             _section('可邀请的机器人'),
-            TideMaterialCard(
-              child: available.isEmpty
-                  ? const ListTile(title: Text('没有可邀请的机器人'))
-                  : Column(
-                      children: [
-                        for (var i = 0; i < available.length; i++) ...[
-                          if (i != 0) const Divider(height: 1, indent: 72),
-                          _member(
-                            available[i].key,
-                            available[i].value,
-                            joined: false,
-                          ),
-                        ],
-                      ],
-                    ),
-            ),
+            if (available.isEmpty)
+              const TideMaterialCard(child: ListTile(title: Text('没有可邀请的机器人')))
+            else
+              for (final entry in available)
+                _member(entry.key, entry.value, joined: false),
           ],
         );
       },

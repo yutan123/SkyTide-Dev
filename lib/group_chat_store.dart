@@ -15,6 +15,7 @@ class GroupChat {
     required this.name,
     required this.memberIds,
     this.avatar = '',
+    this.background,
     this.handoff = true,
     this.pinned = false,
     this.disabled = false,
@@ -29,6 +30,7 @@ class GroupChat {
     name: row['name'] as String,
     memberIds: (jsonDecode(row['members'] as String) as List).cast<String>(),
     avatar: row['avatar'] as String,
+    background: row['chat_background'] as String?,
     handoff: row['handoff'] == 1,
     pinned: row['is_pinned'] == 1,
     disabled: row['is_disabled'] == 1,
@@ -45,6 +47,7 @@ class GroupChat {
   String get scopedId => 'group:$id';
   final int id;
   final String name, avatar;
+  final String? background;
   final List<String> memberIds;
   final bool handoff;
   final bool pinned, disabled;
@@ -76,6 +79,7 @@ class GroupChatStore {
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
         avatar TEXT NOT NULL DEFAULT '',
+        chat_background TEXT,
         members TEXT NOT NULL,
         handoff INTEGER NOT NULL DEFAULT 0,
         is_pinned INTEGER NOT NULL DEFAULT 0,
@@ -84,6 +88,11 @@ class GroupChatStore {
       )
     ''');
     final groupColumns = await db.rawQuery('PRAGMA table_info(group_chats)');
+    if (!groupColumns.any((entry) => entry['name'] == 'chat_background')) {
+      await db.execute(
+        'ALTER TABLE group_chats ADD COLUMN chat_background TEXT',
+      );
+    }
     const defaults = {
       'is_pinned': 0,
       'is_disabled': 0,
@@ -202,6 +211,9 @@ class GroupChatStore {
       'handoff': group.handoff ? 1 : 0,
     });
   }
+
+  Future<void> setBackground(int id, String? path) =>
+      _update(id, {'chat_background': path});
 
   Future<void> setPinned(int id, bool value) =>
       _update(id, {'is_pinned': value ? 1 : 0});

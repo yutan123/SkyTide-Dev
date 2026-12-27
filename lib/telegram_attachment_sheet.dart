@@ -14,6 +14,17 @@ class TelegramAttachmentResult {
   final List<String> paths;
 }
 
+Future<TelegramAttachmentResult?> showChatTelegramAttachments(
+  BuildContext context,
+) => showModalBottomSheet<TelegramAttachmentResult>(
+  context: context,
+  isScrollControlled: true,
+  backgroundColor: Colors.transparent,
+  barrierColor: Colors.black.withValues(alpha: .18),
+  useSafeArea: true,
+  builder: (_) => const TelegramAttachmentSheet(),
+);
+
 class TelegramAttachmentSheet extends StatefulWidget {
   const TelegramAttachmentSheet({super.key});
   @override

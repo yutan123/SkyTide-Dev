@@ -8,11 +8,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'app_permissions.dart';
 import 'db.dart';
+import 'group_chat_store.dart';
 import 'theme.dart';
 import 'tide_appearance_surface.dart';
 
 class ChatBackgroundPage extends StatefulWidget {
-  const ChatBackgroundPage({super.key});
+  const ChatBackgroundPage({super.key, this.groupId});
+
+  final int? groupId;
 
   @override
   State<ChatBackgroundPage> createState() => _ChatBackgroundPageState();
@@ -20,6 +23,7 @@ class ChatBackgroundPage extends StatefulWidget {
 
 class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
   List<Map<String, dynamic>> _bots = const [];
+  Map<String, GroupChat> _groups = {};
   final Set<String> _selected = <String>{};
   Map<String, String> _backgrounds = <String, String>{};
   bool _loading = true;
@@ -38,7 +42,15 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
       _loadError = null;
     });
     try {
-      final bots = await DBManager().queryBots();
+      final groupId = widget.groupId;
+      final bots = groupId == null
+          ? await DBManager().queryBots()
+          : <Map<String, dynamic>>[];
+      final groupStore = GroupChatStore.instance;
+      final groups = groupId == null
+          ? await groupStore.groups()
+          : [if (await groupStore.get(groupId) case final group?) group];
+      final groupRows = {for (final group in groups) group.scopedId: group};
       final prefs = await SharedPreferences.getInstance();
       final backgrounds = <String, String>{};
       for (final bot in bots) {
@@ -48,9 +60,22 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
           backgrounds[id] = path;
         }
       }
+      for (final group in groups) {
+        final path = group.background;
+        if (path != null && path.isNotEmpty && await File(path).exists()) {
+          backgrounds[group.scopedId] = path;
+        }
+      }
       if (!mounted) return;
       setState(() {
-        _bots = bots;
+        _groups = groupRows;
+        _bots = [
+          ...bots,
+          for (final group in groups)
+            {'id': group.scopedId, 'name': group.name},
+        ];
+        if (groupId != null && groupRows.isNotEmpty)
+          _selected.add(groupRows.keys.single);
         _backgrounds = backgrounds;
       });
     } catch (_) {
@@ -74,18 +99,35 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
   }
 
   Future<void> _deleteIfUnused(String path, SharedPreferences prefs) async {
-    if (!path.contains('/chat_backgrounds/')) return;
-    for (final bot in _bots) {
-      final id = bot['id']?.toString() ?? '';
-      if (id.isNotEmpty && prefs.getString('chat_bg_$id') == path) return;
-    }
+    if (!path.replaceAll('\\', '/').contains('/chat_backgrounds/')) return;
+    if (prefs.getKeys().any(
+      (key) => key.startsWith('chat_bg_') && prefs.getString(key) == path,
+    ))
+      return;
+    if ((await GroupChatStore.instance.groups()).any(
+      (group) => group.background == path,
+    ))
+      return;
     final file = File(path);
     if (await file.exists()) await file.delete();
   }
 
+  Future<void> _setBackground(
+    SharedPreferences prefs,
+    String id,
+    String? path,
+  ) async {
+    final group = _groups[id];
+    if (group != null) {
+      await GroupChatStore.instance.setBackground(group.id, path);
+    } else if (!await prefs.setString('chat_bg_$id', path ?? '')) {
+      throw StateError('背景保存失败');
+    }
+  }
+
   Future<void> _pickForSelected() async {
     if (_selected.isEmpty) {
-      _notice('请先选择机器人');
+      _notice('请先选择聊天');
       return;
     }
     if (!await AppPermissions.photos(context, feature: '设置聊天背景图')) return;
@@ -106,7 +148,7 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
     final prefs = await SharedPreferences.getInstance();
     for (final id in _selected) {
       final old = _backgrounds[id];
-      await prefs.setString('chat_bg_$id', file.path);
+      await _setBackground(prefs, id, file.path);
       if (old != null && old != file.path) {
         await _deleteIfUnused(old, prefs);
       }
@@ -117,18 +159,18 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
         _backgrounds[id] = file.path;
       }
     });
-    _notice('已应用到 ${_selected.length} 个机器人');
+    _notice('已应用到 ${_selected.length} 个聊天');
   }
 
   Future<void> _clearSelected() async {
     if (_selected.isEmpty) {
-      _notice('请先选择机器人');
+      _notice('请先选择聊天');
       return;
     }
     final prefs = await SharedPreferences.getInstance();
     for (final id in _selected) {
       final old = _backgrounds[id];
-      await prefs.setString('chat_bg_$id', '');
+      await _setBackground(prefs, id, null);
       if (old != null) await _deleteIfUnused(old, prefs);
     }
     if (!mounted) return;
@@ -137,7 +179,7 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
         _backgrounds.remove(id);
       }
     });
-    _notice('已清除所选机器人的聊天背景');
+    _notice('已清除所选聊天的自定义背景');
   }
 
   void _notice(String text) {
@@ -177,7 +219,7 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
           : _bots.isEmpty
           ? Center(
               child: Text(
-                '暂无机器人',
+                '暂无聊天',
                 style: TextStyle(color: theme.onBackgroundWeak),
               ),
             )
@@ -191,7 +233,7 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
                     child: Row(
                       children: [
                         Text(
-                          '选择机器人',
+                          '选择聊天',
                           style: TextStyle(
                             color: theme.onBackgroundWeak,
                             fontFamily: 'TideFont',
@@ -220,7 +262,7 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
                     activeColor: theme.primary,
                     checkColor: Colors.white,
                     value: selected,
-                    onChanged: _saving
+                    onChanged: _saving || widget.groupId != null
                         ? null
                         : (_) => setState(
                             () => selected
@@ -281,7 +323,7 @@ class _ChatBackgroundPageState extends State<ChatBackgroundPage> {
                     ? null
                     : () => _save(_clearSelected),
                 icon: const Icon(Icons.delete_outline_rounded),
-                label: const Text('清除'),
+                label: Text(widget.groupId == null ? '清除' : '恢复全局'),
               ),
             ),
             const SizedBox(width: 10),

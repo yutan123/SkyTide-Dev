@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skytide/chat_room_components.dart';
+import 'package:skytide/chat_room_wallpaper.dart';
 import 'package:skytide/db.dart';
 import 'package:skytide/group_chat.dart';
 import 'package:skytide/group_chat_store.dart';
@@ -47,6 +48,12 @@ void main() {
       }
       final group = await store.create(members);
       await store.updateProfile(group.id, name: '周末小队', handoff: true);
+      if (previewPath.isEmpty) {
+        await store.setBackground(
+          group.id,
+          File('assets/emojitwo/1f600.png').absolute.path,
+        );
+      }
       final today = DateTime.now();
       final start = DateTime(today.year, today.month, today.day, 18, 42);
       int time(int minutes) =>
@@ -154,6 +161,39 @@ void main() {
           }
         });
       }
+      if (previewPath.isEmpty) {
+        final wallpaper = tester.widget<ChatRoomWallpaper>(
+          find.byType(ChatRoomWallpaper),
+        );
+        expect(wallpaper.path, endsWith('1f600.png'));
+        expect(wallpaper.inheritGlobal, isTrue);
+      }
+      await tester.enterText(find.byType(TextField), '你好');
+      await tester.tap(find.byTooltip('表情'));
+      await tester.pump();
+      expect(find.text('Emoji'), findsOneWidget);
+      expect(find.text('我的表情'), findsOneWidget);
+      final emoji = find.descendant(
+        of: find.byType(GridView),
+        matching: find.byType(TideInkButton),
+      );
+      for (var i = 0; i < 100 && emoji.evaluate().isEmpty; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+      }
+      await tester.tap(emoji.first);
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        startsWith('你好'),
+      );
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        isNot('你好'),
+      );
+      expect(find.text('Emoji'), findsNothing);
       await tester.enterText(find.byType(TextField), '@小天 预览测试');
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('发送'));

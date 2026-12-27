@@ -12,6 +12,8 @@ import 'package:skytide/group_chat.dart';
 import 'package:skytide/group_chat_store.dart';
 import 'package:skytide/group_mentions.dart';
 import 'package:skytide/theme.dart';
+import 'package:skytide/tide_glass_island.dart';
+import 'package:skytide/conversation_list_card.dart';
 import 'package:skytide/ui_components.dart';
 import 'package:skytide/ui_create_bot.dart';
 import 'package:skytide/ui_chat_list.dart';
@@ -60,6 +62,13 @@ void main() {
       expect(card.group.handoff, isTrue);
       expect(card.group.disabled, isFalse);
       expect(card.group.pinned, isFalse);
+      expect(card.group.background, isNull);
+      final other = await store.create(const [GroupMember('a', 'A', '')]);
+      await store.setBackground(1, '/group-wallpaper.png');
+      expect((await store.get(1))!.background, '/group-wallpaper.png');
+      expect((await store.get(other.id))!.background, isNull);
+      await store.setBackground(1, null);
+      expect((await store.get(1))!.background, isNull);
       expect(card.lastTime, 0);
       await store.setPinned(1, true);
       await store.setDisabled(1, true);
@@ -328,17 +337,35 @@ void main() {
     await tester.tap(find.byTooltip('群聊设置'));
     final editAvatar = find.byTooltip('更换群聊头像');
     await wait(editAvatar);
+    await tester.tap(find.text('聊天背景图'));
+    await wait(find.text('恢复全局'));
+    await wait(find.byType(CheckboxListTile));
+    expect(find.byType(CheckboxListTile), findsOneWidget);
+    navigator.currentState!.pop();
+    await tester.pumpAndSettle();
     await tester.enterText(find.widgetWithText(TextField, '群聊名字'), '新群名');
     await tester.tap(find.text('群聊成员'));
     await wait(find.text('可邀请的机器人'));
     await tester.pumpAndSettle();
     final memberA = find.byKey(const ValueKey('group-member:a'));
     final memberB = find.byKey(const ValueKey('group-member:b'));
+    for (final member in [memberA, memberB]) {
+      expect(
+        find.descendant(
+          of: member,
+          matching: find.byType(ConversationListCard),
+        ),
+        findsOneWidget,
+      );
+    }
     Finder action(Finder member, String label) => find.descendant(
       of: member,
-      matching: find.widgetWithText(TextButton, label),
+      matching: find.widgetWithText(TideGlassIsland, label),
     );
-    expect(tester.widget<TextButton>(action(memberA, '踢出')).onPressed, isNull);
+    expect(
+      tester.widget<TideGlassIsland>(action(memberA, '踢出')).onPressed,
+      isNull,
+    );
     await tester.tap(action(memberB, '邀请'));
     await wait(action(memberB, '踢出'));
     await tester.tap(action(memberA, '踢出'));

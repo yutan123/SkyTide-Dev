@@ -9,7 +9,7 @@ class GroupChatPage extends StatefulWidget {
 }
 
 class _GroupChatPageState extends State<GroupChatPage>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, ChatEmojiPanel<GroupChatPage> {
   late GroupChat _group = widget.group;
   Map<String, Map<String, dynamic>> _bots = {};
   List<GroupMessage> _messages = [];
@@ -53,6 +53,7 @@ class _GroupChatPageState extends State<GroupChatPage>
   @override
   void initState() {
     super.initState();
+    _inputFocus.addListener(_closeEmojiOnFocus);
     WidgetsBinding.instance.addObserver(this);
     _proactiveService.status.addListener(_onProactiveStatus);
     _groupMessages = GroupChatStore.messageChanges.listen((id) {
@@ -84,6 +85,11 @@ class _GroupChatPageState extends State<GroupChatPage>
       final db = DBManager();
       final group = await _store.get(_group.id);
       if (group == null) throw StateError('群聊不存在');
+      final background = group.background;
+      final hasLocal =
+          background != null &&
+          background.isNotEmpty &&
+          await File(background).exists();
       final bots = await _botRows();
       final messages = await _store.history(group.id, limit: _limit);
       final avatar = await db.getKV('user_avatar');
@@ -97,6 +103,7 @@ class _GroupChatPageState extends State<GroupChatPage>
       if (!mounted) return;
       setState(() {
         _group = group;
+        _localBackground = hasLocal ? background : null;
         _bots = bots;
         _messages = messages;
         _userName = name?.trim().isNotEmpty == true ? name! : '我';
@@ -157,7 +164,85 @@ class _GroupChatPageState extends State<GroupChatPage>
     });
   }
 
+  bool _emojiOpen = false;
+  String? _localBackground;
+
+  @override
+  TextEditingController get emojiInput => _input;
+  @override
+  FocusNode get emojiFocus => _inputFocus;
+
+  void _toggleEmoji() {
+    if (_emojiOpen) {
+      closeEmojiPanel();
+      if (TideTheme.of(context).usesMessagingLayout) _inputFocus.requestFocus();
+    } else {
+      _inputFocus.unfocus();
+      setState(() => _emojiOpen = true);
+      unawaited(preloadChatEmoji());
+    }
+  }
+
+  @override
+  void closeEmojiPanel() {
+    if (_emojiOpen) setState(() => _emojiOpen = false);
+  }
+
+  void _closeEmojiOnFocus() {
+    if (_inputFocus.hasFocus) closeEmojiPanel();
+  }
+
+  @override
+  void selectChatEmoji(ChatEmojiAsset emoji) {
+    final value = _input.value;
+    final start = value.selection.isValid
+        ? value.selection.start
+        : value.text.length;
+    final end = value.selection.isValid
+        ? value.selection.end
+        : value.text.length;
+    _input.value = TextEditingValue(
+      text: value.text.replaceRange(start, end, emoji.glyph),
+      selection: TextSelection.collapsed(offset: start + emoji.glyph.length),
+    );
+    closeEmojiPanel();
+    if (value.text.isEmpty && _pending.isEmpty) _send();
+  }
+
+  @override
+  void selectChatSticker(Map<String, dynamic> sticker) {
+    final path = sticker['file_path'];
+    if (path is! String || path.isEmpty || _busy) return;
+    setState(() {
+      _pending.removeWhere((item) => item.kind == 'sticker');
+      _pending.add(GroupAttachment('sticker', path, '表情包'));
+    });
+    closeEmojiPanel();
+    if (_input.text.trim().isEmpty && _pending.length == 1) _send();
+  }
+
   Future<void> _openAttachmentMenu(BuildContext anchor) async {
+    if (TideTheme.of(context).isTelegram) {
+      _inputFocus.unfocus();
+      closeEmojiPanel();
+      final result = await showChatTelegramAttachments(context);
+      if (!mounted || result == null) return;
+      if (result.paths.isEmpty) {
+        await _pickAttachment(result.kind);
+      } else if (!_busy) {
+        setState(
+          () => _pending.addAll([
+            for (final path in result.paths)
+              GroupAttachment(
+                result.kind == 'img' ? 'image' : result.kind,
+                path,
+                p.basename(path),
+              ),
+          ]),
+        );
+      }
+      return;
+    }
     final kind = await showChatAttachmentMenu(anchor);
     if (kind != null && mounted) await _pickAttachment(kind);
   }
@@ -166,31 +251,7 @@ class _GroupChatPageState extends State<GroupChatPage>
     if (_busy) return;
     try {
       final picked = <GroupAttachment>[];
-      if (kind == 'sticker') {
-        final stickers = await DBManager().queryStickers();
-        if (!mounted) return;
-        if (stickers.isEmpty) {
-          _notice('没有可用的表情包');
-          return;
-        }
-        final path = await showModalBottomSheet<String>(
-          context: context,
-          builder: (ctx) => GridView.count(
-            padding: const EdgeInsets.all(12),
-            crossAxisCount: 4,
-            children: [
-              for (final sticker in stickers)
-                if (sticker['file_path'] case final String file)
-                  IconButton(
-                    tooltip: sticker['emotion']?.toString() ?? '选择表情包',
-                    onPressed: () => Navigator.pop(ctx, file),
-                    icon: chatStickerPreview(file, fit: BoxFit.contain),
-                  ),
-            ],
-          ),
-        );
-        if (path != null) picked.add(GroupAttachment(kind, path, '表情包'));
-      } else if (kind == 'camera') {
+      if (kind == 'camera') {
         final image = await ImagePicker().pickImage(source: ImageSource.camera);
         if (image != null)
           picked.add(GroupAttachment('image', image.path, image.name));
@@ -200,7 +261,7 @@ class _GroupChatPageState extends State<GroupChatPage>
         for (final image in images) {
           picked.add(GroupAttachment('image', image.path, image.name));
         }
-      } else {
+      } else if (kind == 'file' || kind == 'video') {
         final result = await FilePicker.platform.pickFiles(
           type: kind == 'video' ? FileType.video : FileType.any,
           allowMultiple: true,
@@ -212,8 +273,6 @@ class _GroupChatPageState extends State<GroupChatPage>
       }
       if (!mounted || _busy || picked.isEmpty) return;
       setState(() {
-        if (kind == 'sticker')
-          _pending.removeWhere((item) => item.kind == 'sticker');
         _pending.addAll(picked);
       });
     } catch (_) {
@@ -857,6 +916,7 @@ class _GroupChatPageState extends State<GroupChatPage>
   }
 
   void _startVoice() {
+    closeEmojiPanel();
     _inputFocus.unfocus();
     setState(() => _voiceMode = true);
   }
@@ -864,6 +924,7 @@ class _GroupChatPageState extends State<GroupChatPage>
   void _send() {
     final text = _input.text.trim();
     if (text.isNotEmpty || _pending.isNotEmpty) {
+      closeEmojiPanel();
       unawaited(_run(text: text, pending: List.of(_pending)));
     }
   }
@@ -879,11 +940,18 @@ class _GroupChatPageState extends State<GroupChatPage>
         theme.chatLook.color(ChatLookColor.header) ??
         tideAppearanceFill(context, 'chat.header');
     final fallbackColor = configuredColor ?? theme.surfaceVariant;
+    final customBackground = _localBackground;
+    final inheritedBackground = _group.background != '';
+    final headerBackground =
+        customBackground ??
+        (inheritedBackground && theme.hasGlobalBackground
+            ? theme.globalBackground
+            : null);
     final sample =
         configuredColor == null &&
-            theme.hasGlobalBackground &&
+            headerBackground != null &&
             !theme.usesMessagingLayout
-        ? _headerSample(theme.globalBackground)
+        ? _headerSample(headerBackground)
         : null;
     Widget roomHeader(Color color) => GroupRoomHeader(
       title: _group.name,
@@ -907,22 +975,26 @@ class _GroupChatPageState extends State<GroupChatPage>
                 roomHeader(snapshot.data ?? fallbackColor),
           );
     return PopScope(
+      canPop: !_emojiOpen,
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop) _request?.cancel();
+        if (didPop) {
+          _request?.cancel();
+        } else if (_emojiOpen) {
+          closeEmojiPanel();
+        }
       },
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: WallpaperSampleSurface(
-          inheritWhenEmpty: true,
-          background: theme.pageBackground,
+        body: ChatRoomWallpaperScope(
+          path: customBackground,
+          inheritGlobal: inheritedBackground,
           child: Stack(
             children: [
               Positioned.fill(
-                child: theme.hasGlobalBackground
-                    ? const TideBackground(child: SizedBox.expand())
-                    : theme.isTelegram
-                    ? const TelegramWallpaper()
-                    : const DefaultChatBackground(),
+                child: ChatRoomWallpaper(
+                  path: customBackground,
+                  inheritGlobal: inheritedBackground,
+                ),
               ),
               Column(
                 children: [
@@ -1091,7 +1163,9 @@ class _GroupChatPageState extends State<GroupChatPage>
                   ? _send
                   : null,
               onAddAttachment: ready ? _openAttachmentMenu : null,
-              onToggleEmoji: ready ? () => _pickAttachment('sticker') : null,
+              showEmojiPanel: _emojiOpen,
+              emojiPanelMounted: _emojiOpen,
+              onToggleEmoji: ready ? _toggleEmoji : null,
               onRecord: ready && _members.isNotEmpty ? _startVoice : null,
               onPickSource: ready ? _pickAttachment : null,
               previews: [
@@ -1124,6 +1198,11 @@ class _GroupChatPageState extends State<GroupChatPage>
                     ),
               ],
             ),
+          ),
+        if (!_voiceMode && _emojiOpen)
+          SizedBox(
+            height: chatEmojiPanelHeightFor(context),
+            child: buildEmojiPanel(TideTheme.of(context)),
           ),
       ],
     );
