@@ -1,6 +1,10 @@
 import 'chat_header_color.dart';
 import 'wechat_theme_widgets.dart';
 import 'chat_shared_media.dart';
+import 'chat_media_groups.dart';
+import 'chat_media_stack.dart';
+import 'chat_motion_photo.dart';
+import 'chat_motion_photo_view.dart';
 import 'wallpaper_readability.dart';
 import 'telegram_theme_widgets.dart';
 import 'telegram_attachment_sheet.dart';
@@ -26,12 +30,14 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
 import 'ai.dart';
+import 'audio_recognition.dart';
 import 'app_permissions.dart';
 import 'android_selection_menu.dart';
 import 'bot_avatar_crop_page.dart';
 import 'bot_state.dart';
 import 'db.dart';
 import 'chat_video.dart';
+import 'video_input.dart';
 import 'global_notice.dart';
 import 'group_chat.dart';
 import 'group_chat_runner.dart';

@@ -60,6 +60,20 @@ class NativeBackgroundCoordinator {
     }
   }
 
+  static Future<void> scheduleMemoryReview(String botId, int? at) async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await _channel.invokeMethod<void>('scheduleMemoryReview', {
+        'botId': botId,
+        'at': at,
+      });
+    } on MissingPluginException {
+      // The headless engine hands its next deadline back to the native worker.
+    } on PlatformException catch (error) {
+      debugPrint('Memory review alarm unavailable: ${error.code}');
+    }
+  }
+
   static void start() {
     if (_started || defaultTargetPlatform != TargetPlatform.android) return;
     _started = true;

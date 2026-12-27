@@ -1,3 +1,9 @@
+import 'dart:async';
+
+import 'chat_memory_policy.dart';
+import 'audio_recognition.dart';
+import 'chat_memory_store.dart';
+import 'world_book_service.dart';
 import 'group_chat_transfer.dart';
 import 'group_chat_store.dart';
 import 'tide_appearance_surface.dart';
@@ -429,23 +435,33 @@ class _ProfilePageState extends State<ProfilePage> {
     );
   }
 
-  Future<({String? botId, int? groupId})?> _pickChatTransferTarget(String action) async {
+  Future<({String? botId, int? groupId})?> _pickChatTransferTarget(
+    String action,
+  ) async {
     final groups = await GroupChatStore.instance.groups();
     if (!mounted) return null;
     if (groups.isNotEmpty) {
       final selection = await showModalBottomSheet<int>(
         context: context,
-        builder: (ctx) => SafeArea(child: ListView(
-          shrinkWrap: true,
-          children: [
-            ListTile(leading: const Icon(Icons.person_outline), title: Text('$action私聊记录'),
-                onTap: () => Navigator.pop(ctx, 0)),
-            for (final group in groups)
-              ListTile(leading: const Icon(Icons.groups_outlined),
-                title: Text(group.name), subtitle: Text('$action群聊记录'),
-                onTap: () => Navigator.pop(ctx, group.id)),
-          ],
-        )),
+        builder: (ctx) => SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.person_outline),
+                title: Text('$action私聊记录'),
+                onTap: () => Navigator.pop(ctx, 0),
+              ),
+              for (final group in groups)
+                ListTile(
+                  leading: const Icon(Icons.groups_outlined),
+                  title: Text(group.name),
+                  subtitle: Text('$action群聊记录'),
+                  onTap: () => Navigator.pop(ctx, group.id),
+                ),
+            ],
+          ),
+        ),
       );
       if (selection == null || !mounted) return null;
       if (selection != 0) return (botId: null, groupId: selection);
@@ -464,7 +480,9 @@ class _ProfilePageState extends State<ProfilePage> {
         () => DataTransfer.exclusive(() async {
           final export = target.groupId == null
               ? await DBManager().buildChatExport(target.botId!)
-              : await GroupChatTransfer(GroupChatStore.instance).export(target.groupId!);
+              : await GroupChatTransfer(
+                  GroupChatStore.instance,
+                ).export(target.groupId!);
           try {
             final saved = await DataTransfer.save(
               export.file,
@@ -494,18 +512,22 @@ class _ProfilePageState extends State<ProfilePage> {
   Future<void> _importSelectedChat() => TransferProgress.guard(() async {
     final target = await _pickChatTransferTarget('导入');
     if (target == null || !mounted) return;
-    final confirmed = await _confirmDataOverwrite(target.groupId == null ? '私聊记录' : '所选群聊的聊天记录');
+    final confirmed = await _confirmDataOverwrite(
+      target.groupId == null ? '私聊记录' : '所选群聊的聊天记录',
+    );
     if (!confirmed || !mounted) return;
     try {
       final count = await TransferProgress.run<int?>(
         context,
         '正在读取并导入聊天记录…',
-        () => DataTransfer.pickImport<int>(const [
-          'zip',
-          'json',
-        ], (path) => target.groupId == null
-            ? DBManager().importBotChat(target.botId!, path)
-            : GroupChatTransfer(GroupChatStore.instance).import(target.groupId!, path)),
+        () => DataTransfer.pickImport<int>(
+          const ['zip', 'json'],
+          (path) => target.groupId == null
+              ? DBManager().importBotChat(target.botId!, path)
+              : GroupChatTransfer(
+                  GroupChatStore.instance,
+                ).import(target.groupId!, path),
+        ),
       );
       if (!mounted || count == null) return;
       GlobalNotice.show('已导入 $count 条聊天记录');
@@ -1218,6 +1240,15 @@ class GeneralSettingsPage extends StatefulWidget {
 }
 
 class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
+  ChatMemorySettings _memory = const ChatMemorySettings();
+  final _memoryFields = [
+    TextEditingController(text: '15'),
+    TextEditingController(text: '35'),
+    TextEditingController(text: '50'),
+  ];
+  bool _memoryReady = false;
+  bool _memoryDraftInvalid = false;
+
   bool _dailyQuoteGeneration = true;
   bool _worldBookRecording = true;
   bool _diaryGeneration = true;
@@ -1242,6 +1273,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
   bool _jarvis = false;
   bool _voiceReply = false;
   bool _callEmotionalVoice = true;
+  bool _audioHearing = true;
   String _imageStyle = '写实';
   String _searchProvider = 'Tavily';
   int _stickerChance = 50;
@@ -1285,6 +1317,15 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
 
   Future<void> _load() async {
     final db = DBManager();
+    final memory = await ChatMemoryStore.settings(await db.database);
+    if (!mounted) return;
+    setState(() {
+      _memory = memory;
+      _memoryReady = true;
+      _memoryFields[0].text = '${memory.keep}';
+      _memoryFields[1].text = '${memory.trigger}';
+      _memoryFields[2].text = '${memory.force}';
+    });
     final dailyQuote = await BuiltinGenerationSettings.enabled(
       BuiltinGenerationSettings.dailyQuote,
     );
@@ -1340,6 +1381,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
     final jarvis = await db.getKV('jarvis_enabled');
     final voiceReply = await db.getKV('voice_reply_enabled');
     final callEmotionalVoice = await db.getKV('call_emotional_voice');
+    final audioHearing = await db.getKV(hearingEnabledKey);
     final voiceReplyChance = int.tryParse(
       await db.getKV('voice_reply_chance') ?? '',
     );
@@ -1392,6 +1434,7 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
       _jarvis = jarvis == 'true';
       _voiceReply = voiceReply == 'true';
       _callEmotionalVoice = callEmotionalVoice != 'false';
+      _audioHearing = audioHearing != 'false';
       _voiceReplyChance = (voiceReplyChance ?? 50).clamp(1, 100);
       _voiceReplyChanceController.text = _voiceReplyChance.toString();
       _stickerChance = (stickerChance ?? 50).clamp(1, 100);
@@ -1409,6 +1452,9 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
 
   @override
   void dispose() {
+    for (final field in _memoryFields) {
+      field.dispose();
+    }
     _streamSpeedController.dispose();
     _replyDelayMinController.dispose();
     _replyDelayMaxController.dispose();
@@ -1442,6 +1488,143 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
   Future<void> _save(String key, String value) async {
     await DBManager().insertKV(key, value);
   }
+
+  ChatMemorySettings _draftMemory(ChatMemoryScope scope) => ChatMemorySettings(
+    keep: int.tryParse(_memoryFields[0].text.trim()) ?? 0,
+    trigger: int.tryParse(_memoryFields[1].text.trim()) ?? 0,
+    force: int.tryParse(_memoryFields[2].text.trim()) ?? 0,
+    scope: scope,
+  );
+
+  void _saveMemory({ChatMemoryScope? scope}) {
+    if (!mounted || !_memoryReady || widget.previewOnly) return;
+    final draft = _draftMemory(scope ?? _memory.scope);
+    final next = draft.isValid
+        ? draft
+        : ChatMemorySettings(
+            keep: _memory.keep,
+            trigger: _memory.trigger,
+            force: _memory.force,
+            scope: scope ?? _memory.scope,
+          );
+    final changed = next.encode() != _memory.encode();
+    setState(() {
+      _memoryDraftInvalid = !draft.isValid;
+      _memory = next;
+    });
+    if (changed) {
+      unawaited(
+        _save(ChatMemorySettings.key, next.encode())
+            .then((_) => WorldBookService.instance.runDue(refreshAlarms: true))
+            .catchError((Object error) {
+              debugPrint('Could not save chat memory settings: $error');
+              if (mounted) GlobalNotice.show('记忆设置保存失败，请重试');
+            }),
+      );
+    }
+  }
+
+  Widget _memoryNumber(
+    TideTheme theme,
+    int index,
+    String title,
+    String description,
+  ) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Focus(
+          onFocusChange: (focused) {
+            if (!focused) _saveMemory();
+          },
+          child: TextField(
+            controller: _memoryFields[index],
+            enabled: _memoryReady && !widget.previewOnly,
+            keyboardType: TextInputType.number,
+            inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+            contextMenuBuilder: androidTextContextMenu,
+            onChanged: (_) {
+              if (_memoryDraftInvalid) {
+                setState(
+                  () => _memoryDraftInvalid = !_draftMemory(
+                    _memory.scope,
+                  ).isValid,
+                );
+              }
+            },
+            onSubmitted: (_) => _saveMemory(),
+            decoration: tideSettingsInputDecoration(theme, label: title),
+          ),
+        ),
+        const SizedBox(height: 6),
+        WallpaperText(
+          description,
+          secondary: true,
+          style: TextStyle(
+            fontSize: 12,
+            color: theme.textWeak,
+            fontFamily: 'TideFont',
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _memorySection(TideTheme theme) => TideSettingsGroup(
+    rows: [
+      _memoryNumber(theme, 0, '最少请求轮数', '总结成功后，最近这些轮保留原文，新对话再逐轮加入。'),
+      _memoryNumber(theme, 1, '总结触发阈值', '达到后，告别、安静 5 分钟或每天中午 12 点可触发总结。'),
+      _memoryNumber(theme, 2, '强制总结阈值', '达到后立即总结，不必结束对话。'),
+      if (_memoryDraftInvalid)
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 8, 16, 8),
+          child: Text('需要满足 0 < 最少轮数 < 触发阈值 < 强制阈值；无效数字不会保存。'),
+        ),
+      Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _choiceField(
+              theme: theme,
+              label: '总结范围',
+              value: _memory.scope == ChatMemoryScope.older ? '旧消息' : '全部消息',
+              options: const ['旧消息', '全部消息'],
+              onPick: (value) => _saveMemory(
+                scope: value == '旧消息'
+                    ? ChatMemoryScope.older
+                    : ChatMemoryScope.all,
+              ),
+            ),
+            const SizedBox(height: 8),
+            WallpaperText(
+              '例如已有 ${_memory.trigger} 轮，保留最近 ${_memory.keep} 轮：'
+              '「旧消息」只总结前 ${_memory.trigger - _memory.keep} 轮；'
+              '「全部消息」总结这 ${_memory.trigger} 轮。'
+              '两种都保留最近 ${_memory.keep} 轮原文，不删除聊天记录。',
+              secondary: true,
+              style: TextStyle(
+                fontSize: 12,
+                color: theme.textWeak,
+                fontFamily: 'TideFont',
+              ),
+            ),
+            const SizedBox(height: 6),
+            WallpaperText(
+              '私聊中每次成功发出的机器人回复算一轮，主动联系也算。',
+              secondary: true,
+              style: TextStyle(
+                fontSize: 12,
+                color: theme.textWeak,
+                fontFamily: 'TideFont',
+              ),
+            ),
+          ],
+        ),
+      ),
+    ],
+  );
 
   Widget _choiceField({
     required TideTheme theme,
@@ -1736,7 +1919,13 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                   value: _worldBookRecording,
                   onChanged: (v) {
                     setState(() => _worldBookRecording = v);
-                    _save(BuiltinGenerationSettings.worldBook, '$v');
+                    unawaited(
+                      _save(BuiltinGenerationSettings.worldBook, '$v').then(
+                        (_) => WorldBookService.instance.runDue(
+                          refreshAlarms: true,
+                        ),
+                      ),
+                    );
                   },
                 ),
                 _settingSwitch(
@@ -1783,6 +1972,8 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
                 ),
               ],
             ),
+            const TideSettingsSectionHeader('记忆'),
+            _memorySection(theme),
             const TideSettingsSectionHeader('对话感知'),
             TideSettingsGroup(
               rows: [
@@ -2098,6 +2289,16 @@ class _GeneralSettingsPageState extends State<GeneralSettingsPage> {
             const TideSettingsSectionHeader('语音与通话'),
             TideSettingsGroup(
               rows: [
+                _settingSwitch(
+                  theme: theme,
+                  title: '音频语音听觉模型辅助识别',
+                  description: '用听觉模型转写音频、语音和通话，并识别语气与情绪；关闭后仅用 STT 转写。',
+                  value: _audioHearing,
+                  onChanged: (v) {
+                    setState(() => _audioHearing = v);
+                    _save(hearingEnabledKey, '$v');
+                  },
+                ),
                 _settingSwitch(
                   theme: theme,
                   title: '通话情绪语音',

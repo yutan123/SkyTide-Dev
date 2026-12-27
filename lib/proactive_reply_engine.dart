@@ -10,6 +10,7 @@ import 'db.dart';
 import 'message_delivery_service.dart';
 import 'proactive_request_gate.dart';
 import 'app_log_service.dart';
+import 'world_book_service.dart';
 
 /// Android retains ownership of the execution lease and the final transaction.
 /// Use the ordinary chat pipeline to assemble context, run tools and split text.
@@ -23,14 +24,17 @@ void startProactiveReplyEngine() {
       return null;
     }
     if (call.method == 'finishDelivery') {
-      await MessageDeliveryService.instance.flushPluginMessages(
-        call.arguments as String,
-      );
-      return null;
+      final botId = call.arguments as String;
+      await MessageDeliveryService.instance.flushPluginMessages(botId);
+      return WorldBookService.instance.nextWake(botId);
     }
     if (call.method != 'generate') throw MissingPluginException();
     final args = Map<Object?, Object?>.from(call.arguments as Map);
     final botId = args['botId'] as String;
+    if (args['kind'] == 'memory') {
+      await WorldBookService.instance.triggerMemoryJudgment(botId);
+      return {'success': true};
+    }
     return MessageDeliveryService.instance.afterReply(botId, () async {
       final kind = args['kind'] as String? ?? 'proactive';
       final generation = args['generation'] as String?;

@@ -10,6 +10,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'chat_image.dart';
 import 'chat_look.dart';
 import 'chat_media_gallery.dart';
+import 'chat_motion_photo_view.dart';
 import 'global_notice.dart';
 import 'image_detail_page.dart';
 import 'theme.dart';
@@ -64,9 +65,10 @@ class ChatPhotoMessage extends StatelessWidget {
     required this.path,
     this.sticker = false,
     this.hasText = false,
+    this.livePhoto = false,
   });
   final String path;
-  final bool sticker, hasText;
+  final bool sticker, hasText, livePhoto;
 
   @override
   Widget build(BuildContext context) {
@@ -100,7 +102,9 @@ class ChatPhotoMessage extends StatelessWidget {
     return Padding(
       padding: EdgeInsets.only(bottom: gap),
       child: GestureDetector(
-        onTap: () => previewChatImage(context, path),
+        onTap: () => livePhoto
+            ? playChatMotionPhoto(context, path)
+            : previewChatImage(context, path),
         child: sticker
             ? ClipRRect(
                 borderRadius: BorderRadius.circular(12),
@@ -113,6 +117,17 @@ class ChatPhotoMessage extends StatelessWidget {
                     cacheWidth: 224,
                   ),
                 ),
+              )
+            : livePhoto
+            ? Stack(
+                children: [
+                  ChatImage(path: path),
+                  const Positioned(
+                    top: 7,
+                    right: 7,
+                    child: ChatMotionPhotoBadge(),
+                  ),
+                ],
               )
             : ChatImage(path: path),
       ),

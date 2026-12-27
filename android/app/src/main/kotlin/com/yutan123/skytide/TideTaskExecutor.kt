@@ -47,6 +47,10 @@ object TideTaskExecutor {
 
             // 根据任务类型执行
             when (taskConfig.optString("task_type")) {
+                "MEMORY_REVIEW" -> {
+                    TideProactiveReplyEngine.reviewMemory(context, taskConfig.getString("bot_id"), scheduledTime)
+                    markExecutionFinished(context, executionId, "success", null, null)
+                }
                 "FUTURE_TASK" -> TideFutureTasks.execute(context, taskId, executionId)
                 "PROACTIVE_REPLY" -> executeProactiveReply(context, taskConfig.put("scheduled_time", scheduledTime), executionId)
                 "VITAL_SIGNS" -> {
@@ -425,6 +429,22 @@ object TideTaskExecutor {
                         db.execSQL("UPDATE chat_history SET reply_display_json=? WHERE id=? AND bot_id=?",
                             arrayOf(metadata, lastId, botId))
                     }
+                }
+                val memoryEpoch = reply?.optString("memory_epoch").orEmpty()
+                if (memoryEpoch.isNotBlank() && (hasThought || segments.isNotEmpty() || assets.isNotEmpty())) {
+                    val epoch = TideStore.rows(db, "SELECT epoch FROM chat_memory_state WHERE bot_id=?", botId)
+                        .firstOrNull()?.optString("epoch")
+                    check(epoch == memoryEpoch) { "Chat was cleared during the request" }
+                    db.execSQL("INSERT OR IGNORE INTO chat_memory_turns(bot_id,request_id,first_at,completed_at) VALUES (?,?,?,?)",
+                        arrayOf(botId, groupId, now, now))
+                    db.execSQL("""
+                        INSERT OR IGNORE INTO chat_memory_messages(message_id,bot_id,seq)
+                        SELECT h.id,h.bot_id,t.seq FROM chat_history h JOIN chat_memory_turns t
+                        ON t.request_id=h.reply_group_id AND t.bot_id=h.bot_id
+                        WHERE h.bot_id=? AND h.reply_group_id=?
+                    """.trimIndent(), arrayOf(botId,groupId))
+                    db.execSQL("UPDATE chat_memory_state SET last_activity=MAX(last_activity,?),farewell=0 WHERE bot_id=?",
+                        arrayOf(now,botId))
                 }
                 db.execSQL("UPDATE bots SET last_msg_time=MAX(COALESCE(last_msg_time,0),?) WHERE id=?",arrayOf(now + segments.size + assets.size,botId))
                 db.execSQL("UPDATE background_task_executions SET status='success',finished_at=?,result_json=? WHERE execution_id=?",arrayOf(now,content,executionId))

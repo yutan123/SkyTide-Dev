@@ -54,6 +54,10 @@ object TideProactiveReplyEngine {
         }
     }
 
+    suspend fun reviewMemory(context: Context, botId: String, scheduledTime: Long) {
+        runChat(context, botId, mapOf("kind" to "memory"), memoryWake = scheduledTime) { it.getOrThrow() }
+    }
+
     private fun requireReply(context: Context, response: JSONObject): JSONObject {
         if (TideBackgroundLog.enabled(context)) {
             response.optJSONArray("request_logs")?.let { logs ->
@@ -72,6 +76,7 @@ object TideProactiveReplyEngine {
         botId: String,
         arguments: Map<String, String?>,
         allowed: (suspend () -> Boolean)? = null,
+        memoryWake: Long? = null,
         settle: (Result<JSONObject>) -> T
     ): T = withContext(Dispatchers.Main) {
         if (allowed?.invoke() == false) {
@@ -158,20 +163,30 @@ object TideProactiveReplyEngine {
             monitor?.cancel()
             try {
                 withContext(NonCancellable) {
-                    withTimeoutOrNull(5_000L) {
-                        suspendCancellableCoroutine<Unit> { done ->
+                    val deadline = withTimeoutOrNull(5_000L) {
+                        suspendCancellableCoroutine<Pair<Boolean, Long?>> { done ->
                             channel.invokeMethod("finishDelivery", botId, object : MethodChannel.Result {
-                                override fun success(value: Any?) { done.resume(Unit) }
-                                override fun error(code: String, message: String?, details: Any?) {
-                                    android.util.Log.w("TideProactiveReply", "Plugin delivery deferred: $code")
-                                    done.resume(Unit)
+                                override fun success(value: Any?) {
+                                    done.resume(true to (value as? Number)?.toLong())
                                 }
-                                override fun notImplemented() { done.resume(Unit) }
+                                override fun error(code: String, message: String?, details: Any?) {
+                                    android.util.Log.w("TideProactiveReply", "Delivery follow-up deferred: $code")
+                                    done.resume(false to null)
+                                }
+                                override fun notImplemented() { done.resume(false to null) }
                             })
                         }
                     }
+                    if (deadline != null && deadline.first) {
+                        withContext(Dispatchers.IO) {
+                            check(TideMemoryReviewTasks.schedule(context, botId, deadline.second, memoryWake))
+                        }
+                    } else if (memoryWake != null) {
+                        error("Could not obtain the next memory review deadline")
+                    }
                 }
             } catch (e: Exception) {
+                if (memoryWake != null) throw e // Let native work retry an incomplete wake.
                 // Never turn an already committed reply into a failed task.
                 android.util.Log.w("TideProactiveReply", "Plugin delivery will recover from disk", e)
             } finally {

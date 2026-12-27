@@ -6,6 +6,10 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'db.dart';
 import 'ai.dart';
+import 'bot_state.dart';
+import 'chat_memory_store.dart';
+import 'native_background_coordinator.dart';
+import 'proactive_request_gate.dart';
 import 'memory_prompt_policy.dart';
 import 'memory_retrieval_service.dart';
 import 'memory_retrieval_policy.dart';
@@ -119,90 +123,164 @@ class WorldBookService {
 
   final DBManager db = DBManager();
 
-  // 对话结束计时器管理（key: botId, value: Timer）
-  final Map<String, Timer> _conversationTimers = {};
-  final Map<String, bool> _pendingJudgments = {}; // 防止重复触发
+  bool _scanning = false;
 
-  /// 重置对话结束计时器（5分钟无互动后触发AI记忆判断）
-  void resetConversationTimer(String botId) {
-    // 取消现有计时器
-    _conversationTimers[botId]?.cancel();
-
-    // 启动新计时器：5分钟后触发
-    _conversationTimers[botId] = Timer(const Duration(minutes: 5), () {
-      triggerMemoryJudgment(botId);
-    });
-  }
-
-  /// 取消对话结束计时器
-  void cancelConversationTimer(String botId) {
-    _conversationTimers[botId]?.cancel();
-    _conversationTimers.remove(botId);
-  }
-
-  /// 触发AI记忆判断（对话结束时调用）
-  Future<void> triggerMemoryJudgment(String botId) async {
-    cancelConversationTimer(botId);
+  Future<int?> nextWake(String botId) async {
     if (!await BuiltinGenerationSettings.enabled(
       BuiltinGenerationSettings.worldBook,
-    ))
-      return;
-    // 防止重复触发
-    if (_pendingJudgments[botId] == true) return;
-    _pendingJudgments[botId] = true;
+    )) {
+      return null;
+    }
+    final bot = await db.getBotById(botId);
+    if (bot == null || isBotDisabled(bot['is_disabled'])) return null;
+    return ChatMemoryStore.wakeAt(await db.database, botId, DateTime.now());
+  }
 
+  Future<void> onChatDelivered(String botId) async {
     try {
-      // 取消计时器
-      cancelConversationTimer(botId);
+      final deadline = await nextWake(botId);
+      await NativeBackgroundCoordinator.scheduleMemoryReview(botId, deadline);
+      if (deadline != null &&
+          deadline <= DateTime.now().millisecondsSinceEpoch) {
+        await triggerMemoryJudgment(botId);
+        await NativeBackgroundCoordinator.scheduleMemoryReview(
+          botId,
+          await nextWake(botId),
+        );
+      }
+    } catch (error) {
+      debugPrint('[WorldBook] Could not check delivered chat: $error');
+    }
+  }
 
-      // SQL must select the newest records before limiting, then restore order.
-      final messages = recentTaskMessages(
-        await db.queryMessages(botId, limit: 160, descending: true),
-        limit: 40,
+  Future<void> runDue({bool refreshAlarms = false}) async {
+    if (_scanning) return;
+    _scanning = true;
+    try {
+      final database = await db.database;
+      final rows = await database.query(
+        'chat_memory_state',
+        columns: ['bot_id'],
       );
-      if (messages.length < 2) return;
-      final cursorKey = 'memory_review_cursor_$botId';
-      final lastId = await db.getKV(cursorKey);
-      final previous = messages.indexWhere((m) => m['id'] == lastId);
-      final fresh = previous >= 0
-          ? messages.skip(previous + 1).toList()
-          : messages;
-      if (fresh.isEmpty) return;
+      for (final row in rows) {
+        final botId = row['bot_id'] as String;
+        final due = await nextWake(botId);
+        if (due != null && due <= DateTime.now().millisecondsSinceEpoch) {
+          await onChatDelivered(botId);
+        } else if (refreshAlarms) {
+          await NativeBackgroundCoordinator.scheduleMemoryReview(botId, due);
+        }
+      }
+    } catch (error) {
+      debugPrint('[WorldBook] Could not check memory deadlines: $error');
+    } finally {
+      _scanning = false;
+    }
+  }
+
+  Future<void> triggerMemoryJudgment(String botId) async {
+    final job = 'chat_memory_$botId';
+    String? lease;
+    Duration? retry;
+    try {
+      final database = await db.database;
+      final due = await nextWake(botId);
+      if (due == null || due > DateTime.now().millisecondsSinceEpoch) return;
+      lease = await db.claimBackgroundJob(
+        job,
+        lease: const Duration(minutes: 6),
+      );
+      if (lease == null) return;
+      final snapshot = await database.transaction(
+        (txn) => ChatMemoryStore.take(txn, botId, DateTime.now()),
+      );
+      if (snapshot == null) return;
+      if (!snapshot.forced &&
+          !snapshot.noon &&
+          await ProactiveRequestGate.chatInProgress(database, botId)) {
+        retry = const Duration(seconds: 30);
+        return;
+      }
+
+      // Linked user rows belong to a delivered turn even if the UI has not yet
+      // cleared an earlier failed attempt's status. Never summarize tool annotations
+      // or an inner thought as something that was said to the user.
+      final fresh = recentTaskMessages(
+        snapshot.rows.reversed
+            .map(
+              (m) => {
+                ...m,
+                if (m['role'] == 'user') ...{
+                  'send_status': 'sent',
+                  'error_code': null,
+                  'error_log': null,
+                },
+              },
+            )
+            .toList(),
+        limit: snapshot.rows.length,
+      );
       final recentWorldBook = await db.queryMemories(botId, limit: 200);
       final existing = recentWorldBook
           .where((m) => m['category'] == '记忆')
           .toList();
-      final prompt =
-          '【任务】只整理新增真实对话中的“记忆”事件条目；寒暄与琐事不记。\n'
-          '$memoryCategoryPolicy\n'
-          '【禁止】修改人物画像、自我认知或关系；混淆你与对方的经历；保存内部指令、推测或编造的事实。'
-          '未来约定须明确标为计划。\n'
-          '【写入】先对照已有条目及本批 actions 去重；同一件事没有新增事实不操作。'
-          '补充或更正用 update 和原 id，保留旧有效信息并提交完整新版，禁止重复 create 或删除无关内容。\n'
-          '【输出】只输出 JSON；无变更返回 {"needUpdate":false,"actions":[]}。'
-          '有变更返回 {"needUpdate":true,"actions":[...]}，每项为 '
-          '{"type":"create|update|delete","id":"更新或删除时的已有id",'
-          '"title":"标题","content":"事实正文","keys":["关键词"],"priority":50}。'
-          '\n当前本地时间：${DateTime.now().toIso8601String()}'
-          '\n新增对话：${taskTranscript(fresh)}'
-          '\n${recentMemoryReference(recentWorldBook)}'
-          '\n已有记忆（只用于去重和更正）：${jsonEncode(existing)}';
-      final result = await AIManager().sendMessage(
-        botId: botId,
-        task: AIRequestTask.memoryReview,
-        text: prompt,
-        priority: false,
-        persistResponse: false,
-      );
-      if (result['success'] != true ||
-          !await BuiltinGenerationSettings.enabled(
-            BuiltinGenerationSettings.worldBook,
-          ))
-        return;
-      final judgment = jsonDecode(result['reply'] as String);
-      final actions = validateMemoryReview(judgment, existing);
-      final database = await db.database;
-      await database.transaction((txn) async {
+      final token = AICancellationToken();
+      retry = const Duration(minutes: 1);
+      final actions = fresh.isEmpty
+          ? <Map<String, dynamic>>[]
+          : await (() async {
+              final result = await AIManager()
+                  .sendMessage(
+                    botId: botId,
+                    task: AIRequestTask.memoryReview,
+                    text: worldBookReviewPrompt(
+                      now: DateTime.now(),
+                      transcript: taskTranscript(fresh),
+                      recentWorldBook: recentWorldBook,
+                      existing: existing,
+                    ),
+                    priority: false,
+                    persistResponse: false,
+                    cancellationToken: token,
+                  )
+                  .timeout(
+                    const Duration(minutes: 4),
+                    onTimeout: () {
+                      token.cancel();
+                      throw TimeoutException('世界书总结超时');
+                    },
+                  );
+              if (result['success'] != true) {
+                throw StateError(result['error']?.toString() ?? '世界书总结失败');
+              }
+              return validateMemoryReview(
+                jsonDecode(result['reply'] as String),
+                existing,
+              );
+            })();
+      final saved = await database.transaction((txn) async {
+        final guard = await txn.query(
+          'kv_store',
+          where: 'key = ? AND value = ?',
+          whereArgs: ['job_lease_$job', lease],
+        );
+        final enabled = await txn.query(
+          'kv_store',
+          columns: ['value'],
+          where: 'key = ?',
+          whereArgs: [BuiltinGenerationSettings.worldBook],
+        );
+        if (guard.isEmpty ||
+            enabled.firstOrNull?['value'] == 'false' ||
+            !await ChatMemoryStore.advance(
+              txn,
+              botId,
+              snapshot,
+              DateTime.now(),
+            )) {
+          return false;
+        }
+        final stamp = DateTime.now().microsecondsSinceEpoch;
         for (var i = 0; i < actions.length; i++) {
           final action = actions[i];
           final type = action['type'];
@@ -221,7 +299,7 @@ class WorldBookService {
               continue;
             await txn.insert('memories', {
               ...values,
-              'id': 'mem_${now}_$i',
+              'id': 'mem_${botId}_${stamp}_$i',
               'bot_id': botId,
               'category': '记忆',
               'type': 'short',
@@ -236,14 +314,18 @@ class WorldBookService {
             );
           }
         }
+        return true;
       });
-      await db.setKV(cursorKey, fresh.last['id'].toString());
-      debugPrint('[WorldBook] 记忆判断完成，执行了 ${actions.length} 个操作');
+      retry = null;
+      if (saved) {
+        debugPrint('[WorldBook] 记忆总结完成，执行了 ${actions.length} 个操作');
+      }
     } catch (e, st) {
-      debugPrint('[WorldBook] 记忆判断异常: $e');
+      debugPrint('[WorldBook] 记忆总结失败，上下文未缩短: $e');
       debugPrint(st.toString());
     } finally {
-      _pendingJudgments.remove(botId);
+      if (lease != null)
+        await db.releaseBackgroundJob(job, lease, cooldown: retry);
     }
   }
 

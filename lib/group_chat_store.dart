@@ -7,6 +7,7 @@ import 'package:sqflite/sqflite.dart';
 
 import 'db.dart';
 import 'group_chat.dart';
+import 'audio_recognition.dart';
 import 'group_mentions.dart';
 
 class GroupChat {
@@ -128,7 +129,12 @@ class GroupChatStore {
         "ALTER TABLE group_chat_messages ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]'",
       );
     }
-    for (final column in ['attachment_json', 'sources_json', 'card_json']) {
+    for (final column in [
+      'attachment_json',
+      'sources_json',
+      'card_json',
+      'audio_recognition_json',
+    ]) {
       if (!columns.any((entry) => entry['name'] == column)) {
         await db.execute(
           "ALTER TABLE group_chat_messages ADD COLUMN $column TEXT",
@@ -359,6 +365,9 @@ class GroupChatStore {
     row['created_at'] as int,
     id: row['id'] as int,
     cardJson: row['card_json'] as String?,
+    audioRecognition: AudioRecognition.fromStorage(
+      row['audio_recognition_json'],
+    ),
     attachment: GroupAttachment.decode(
       jsonDecode(row['attachment_json'] as String? ?? 'null'),
     ),
@@ -371,7 +380,11 @@ class GroupChatStore {
     ),
   );
 
-  Future<List<GroupMessage>> contextHistory(int groupId, int budget) async {
+  Future<List<GroupMessage>> contextHistory(
+    int groupId,
+    int budget, {
+    bool includeAudioCues = true,
+  }) async {
     final db = await database();
     final found = <GroupMessage>[];
     int? before;
@@ -403,7 +416,11 @@ class GroupChatStore {
         }
         final message = _messageFromRow(row);
         found.add(message);
-        cost += estimateTokens(jsonEncode(GroupTurn.historyEntry(message)));
+        cost += estimateTokens(
+          jsonEncode(
+            GroupTurn.historyEntry(message, includeAudioCues: includeAudioCues),
+          ),
+        );
         hasUser = hasUser || message.isUser;
       }
       before = rows.last['id'] as int;
@@ -437,6 +454,7 @@ class GroupChatStore {
         : jsonEncode(message.attachment!.toJson()),
     'sources_json': jsonEncode(message.sources),
     'card_json': message.cardJson,
+    'audio_recognition_json': message.audioRecognition?.encode(),
   };
 
   Future<int> append(int groupId, GroupMessage message) async {

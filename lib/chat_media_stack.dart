@@ -1,5 +1,6 @@
 import 'chat_look.dart';
 import 'chat_look_widgets.dart';
+import 'chat_motion_photo_view.dart';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -15,10 +16,11 @@ class ChatStackMedia {
     required this.id,
     required this.path,
     required this.isVideo,
+    this.isLivePhoto = false,
   });
   final String id;
   final String path;
-  final bool isVideo;
+  final bool isVideo, isLivePhoto;
 }
 
 /// A fixed-size deck: decoding a photo or video poster cannot move the chat.
@@ -471,7 +473,7 @@ class _StackPreviewState extends State<_StackPreview> {
       BoxFit.cover,
     );
     if (!widget.item.isVideo) {
-      return Image(
+      final image = Image(
         image: ResizeImage.resizeIfNeeded(
           640,
           null,
@@ -479,6 +481,14 @@ class _StackPreviewState extends State<_StackPreview> {
         ),
         fit: fit,
         errorBuilder: (_, __, ___) => _unavailable(),
+      );
+      if (!widget.item.isLivePhoto) return image;
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          image,
+          const Positioned(top: 7, right: 7, child: ChatMotionPhotoBadge()),
+        ],
       );
     }
     return FutureBuilder<VideoPoster>(

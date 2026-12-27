@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'assistant_markup.dart';
+import 'audio_recognition.dart';
+import 'chat_motion_photo.dart';
 import 'group_mentions.dart';
 
 class GroupMember {
@@ -26,11 +28,13 @@ class GroupMessage {
     this.attachment,
     this.sources = const [],
     this.cardJson,
+    this.audioRecognition,
   });
 
   final int? id;
   final String? cardJson;
   final GroupAttachment? attachment;
+  final AudioRecognition? audioRecognition;
   final List<Map<String, String>> sources;
   final String? senderId;
   final String senderName, text;
@@ -40,12 +44,28 @@ class GroupMessage {
 }
 
 class GroupAttachment {
-  const GroupAttachment(this.kind, this.path, this.name);
+  const GroupAttachment(this.kind, this.path, this.name, {this.batch});
 
-  static const kinds = {'image', 'sticker', 'video', 'file'};
+  static const kinds = {
+    'image',
+    'sticker',
+    'video',
+    'file',
+    'audio',
+    chatLivePhotoType,
+  };
   final String kind, path, name;
+  final String? batch;
 
-  Map<String, String> toJson() => {'kind': kind, 'path': path, 'name': name};
+  GroupAttachment withPath(String value) =>
+      GroupAttachment(kind, value, name, batch: batch);
+
+  Map<String, String> toJson() => {
+    'kind': kind,
+    'path': path,
+    'name': name,
+    if (batch != null) 'batch': batch!,
+  };
 
   static GroupAttachment? decode(Object? value) {
     if (value is! Map) return null;
@@ -56,7 +76,13 @@ class GroupAttachment {
         name is! String ||
         name.isEmpty)
       return null;
-    return GroupAttachment(kind as String, path, name);
+    final batch = value['batch'];
+    return GroupAttachment(
+      kind as String,
+      path,
+      name,
+      batch: batch is String && batch.isNotEmpty ? batch : null,
+    );
   }
 }
 
@@ -178,6 +204,7 @@ class GroupTurn {
     required bool voice,
     required bool initial,
     bool addressed = false,
+    bool includeAudioCues = true,
   }) {
     final replyTo = addressed
         ? history.where((m) => m.isUser).lastOrNull
@@ -196,7 +223,11 @@ class GroupTurn {
           : '接续当前上下文',
       'history': [
         for (final message in history)
-          historyEntry(message, replyToThis: identical(message, replyTo)),
+          historyEntry(
+            message,
+            replyToThis: identical(message, replyTo),
+            includeAudioCues: includeAudioCues,
+          ),
       ],
       // Integer slots avoid model typos in long database IDs.
       'handoff_options': [
@@ -209,6 +240,7 @@ class GroupTurn {
   static Map<String, Object?> historyEntry(
     GroupMessage message, {
     bool replyToThis = false,
+    bool includeAudioCues = true,
   }) => {
     'id': message.senderId,
     'name': message.isUser ? '用户' : message.senderName,
@@ -217,9 +249,19 @@ class GroupTurn {
       'attachment': {
         'kind': attachment.kind,
         'name': attachment.name,
-        if (message.id case final id?)
-          'reference': attachment.kind == 'video' ? 'VID-group_$id' : id,
+        if (attachment.kind != 'audio' && message.id != null)
+          'reference': switch (attachment.kind) {
+            chatLivePhotoType => livePhotoReference(message.id!, group: true),
+            'video' => 'VID-group_${message.id}',
+            _ => message.id,
+          },
       },
+    if (message.audioRecognition case final audio? when message.isUser) ...{
+      if (message.attachment?.kind == 'audio' && audio.transcript.isNotEmpty)
+        'audio_transcript': audio.transcript,
+      if (includeAudioCues && audio.cues != null)
+        'audio_cues': audio.cues!.toJson(),
+    },
     if (replyToThis) 'reply_to_this': true,
     if (message.mentions.isNotEmpty)
       'mentions': message.mentions.map((m) => m.memberId).toSet().toList(),
@@ -242,22 +284,46 @@ class GroupTurn {
       orElse: () => const {},
     );
     Map<String, dynamic> fitEntry(Map<String, dynamic> entry, int limit) {
-      final runes = (entry['text'] as String).runes.toList();
-      var low = 0;
-      var high = runes.length;
-      while (low < high) {
-        final mid = (low + high + 1) ~/ 2;
-        final candidate = {
-          ...entry,
-          'text': String.fromCharCodes(runes.take(mid)),
-        };
-        if (countTokens(jsonEncode(candidate)) + 1 <= limit) {
-          low = mid;
-        } else {
-          high = mid - 1;
+      if (countTokens(jsonEncode(entry)) + 1 <= limit) return entry;
+      final fields = [
+        'text',
+        if (entry['audio_transcript'] is String) 'audio_transcript',
+      ];
+      final fitted = {...entry, for (final field in fields) field: ''};
+      // Prefer the user's actual words over the acoustic inference when tight.
+      fitted.remove('audio_cues');
+      void fitText(String text, void Function(String) write) {
+        final runes = text.runes.toList();
+        var low = 0;
+        var high = runes.length;
+        while (low < high) {
+          final mid = (low + high + 1) ~/ 2;
+          write(String.fromCharCodes(runes.take(mid)));
+          if (countTokens(jsonEncode(fitted)) + 1 <= limit) {
+            low = mid;
+          } else {
+            high = mid - 1;
+          }
         }
+        write(String.fromCharCodes(runes.take(low)));
       }
-      return {...entry, 'text': String.fromCharCodes(runes.take(low))};
+
+      for (final field in fields) {
+        fitText(entry[field] as String, (value) => fitted[field] = value);
+      }
+      // For a sound-only message there are no spoken words to prioritize.
+      if (entry['audio_cues'] case {
+        'sound': final String sound,
+      } when fields.every((field) => (entry[field] as String).trim().isEmpty)) {
+        fitText(sound, (value) {
+          if (value.isEmpty) {
+            fitted.remove('audio_cues');
+          } else {
+            fitted['audio_cues'] = {'sound': value};
+          }
+        });
+      }
+      return fitted;
     }
 
     final anchor = requiredUser.isEmpty
@@ -272,7 +338,11 @@ class GroupTurn {
       final cost = countTokens(jsonEncode(entry)) + 1;
       if (cost > remaining) {
         final partial = fitEntry(entry, remaining);
-        if ((partial['text'] as String).isNotEmpty) kept.add(partial);
+        if ((partial['text'] as String).isNotEmpty ||
+            partial['audio_transcript']?.toString().isNotEmpty == true ||
+            partial['audio_cues'] != null) {
+          kept.add(partial);
+        }
         break;
       }
       kept.add(entry);

@@ -8,6 +8,7 @@ import 'dart:ui' as ui;
 import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'package:ffmpeg_kit_flutter_new/return_code.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -26,6 +27,7 @@ class MediaStorageService {
       '${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(1 << 32)}';
   bool _running = false;
   Timer? _retry;
+  bool _workerEnabled = true;
   ReceivePort? _updates;
   static const _portName = 'skytide.media.storage.updates';
 
@@ -94,8 +96,15 @@ class MediaStorageService {
         whereArgs: [source]);
   }
 
+  /// Isolated SQL tests exercise queue writes without launching platform work.
+  @visibleForTesting
+  void setWorkerEnabledForTesting(bool enabled) {
+    _workerEnabled = enabled;
+    if (!enabled) _retry?.cancel();
+  }
+
   void kick() {
-    if (_running || _retry?.isActive == true) return;
+    if (!_workerEnabled || _running || _retry?.isActive == true) return;
     _retry?.cancel();
     _retry = Timer(const Duration(seconds: 2), () {
       unawaited(_drain().catchError((Object error, StackTrace stack) {

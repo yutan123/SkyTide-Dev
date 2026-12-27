@@ -7,6 +7,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:skytide/ai.dart';
 import 'package:skytide/app_log_service.dart';
 import 'package:skytide/db.dart';
+import 'package:skytide/chat_memory_policy.dart';
+import 'package:skytide/world_book_service.dart';
 
 import 'support/sqlite_bridge.dart';
 
@@ -41,6 +43,8 @@ void main() {
           bool streaming = true,
           bool callTool = false,
           bool nativeOwnsDelivery = false,
+          bool persist = false,
+          Set<String> inputIds = const {},
           AIRequestTask task = AIRequestTask.chat,
           String response = '正常回复。'}) =>
       http.runWithClient(
@@ -48,7 +52,8 @@ void main() {
                 botId: 'cache-bot',
                 task: task,
                 text: text,
-                persistResponse: false,
+                persistResponse: persist,
+                currentMessageIds: inputIds,
                 nativeOwnsDelivery: nativeOwnsDelivery,
                 enableAutoSummary: false,
                 skipLifeState: true,
@@ -414,29 +419,82 @@ void main() {
     );
   });
 
-  test('actual window rollover is distinguished from reloading a saved cursor',
+  test('one delivered round per chat request, not per tool request or input bubble',
+      () async {
+    await message('u1', 'user', '回看', 1700000000000);
+    await message('u2', 'user', '旧图', 1700000001000);
+    final result = await send(
+      '回看旧图',
+      streaming: false,
+      callTool: true,
+      persist: true,
+      inputIds: {'u1', 'u2'},
+    );
+    expect(result['success'], isTrue, reason: '$result');
+    expect(payloads, hasLength(2));
+
+    final database = await db.database;
+    final rounds = await database.query('chat_memory_turns');
+    expect(rounds, hasLength(1));
+    final linked = await database.query('chat_memory_messages');
+    expect(linked.map((m) => m['message_id']), containsAll(['u1', 'u2', result['message_id']]));
+
+    final proactive = await send(
+      '主动联系',
+      task: AIRequestTask.proactiveChat,
+      streaming: false,
+      persist: true,
+    );
+    expect(proactive['success'], isTrue, reason: '$proactive');
+    expect(await database.query('chat_memory_turns'), hasLength(2));
+  });
+
+  test('private requests trim by successful memory review, never by legacy token cap',
       () async {
     await db.updateBot('cache-bot', {'max_tokens': 1000});
+    await db.setKV(ChatMemorySettings.key,
+        const ChatMemorySettings(keep: 2, trigger: 4, force: 6).encode());
     for (var i = 0; i < 12; i++) {
-      await message('history-$i', i.isEven ? 'user' : 'assistant', 'x' * 800,
-          1700000000000 + i * 1000);
+      await message('history-$i', i.isEven ? 'user' : 'assistant',
+          'retained-marker-$i! ${'x' * 950}', 1700000000000 + i * 1000);
     }
-    await message('u1', 'user', '第一轮', 1700000020000);
-    expect((await send('第一轮'))['success'], isTrue);
-    await message('a1', 'assistant', '正常回复。', 1700000021000);
-    await message('u2', 'user', '第二轮', 1700000022000);
-    expect((await send('第二轮'))['success'], isTrue);
-    final diagnostics = reports('完整请求前缀变化诊断');
-    final first = diagnostics[0]['history_window'] as Map;
-    final second = diagnostics[1]['history_window'] as Map;
-    expect(first['rolled_messages'], greaterThan(0));
-    expect(second['rolled_messages'], 0);
-    expect(second['removed_messages'], greaterThan(0));
-    expect(second['start_id'], first['start_id']);
-    expect(second['previous_start_id'], first['start_id']);
-    final count = first['retained_messages'] as int;
-    expect((payloads[1]['messages'] as List).take(count + 1).toList(),
-        (payloads[0]['messages'] as List).take(count + 1).toList());
+    expect((await send('第一轮', streaming: false))['success'], isTrue);
+    final first = (reports('完整请求前缀变化诊断').last['history_window'] as Map);
+    expect(first['policy'], 'request_rounds');
+    expect(first['retained_messages'], 12);
+
+    Future<String> review(String result) async {
+      late String transcript;
+      await http.runWithClient(
+        () => WorldBookService.instance.triggerMemoryJudgment('cache-bot'),
+        () => MockClient((request) async {
+          final payload = jsonDecode(request.body) as Map;
+          transcript = (payload['messages'] as List).last['content'] as String;
+          return http.Response(jsonEncode({
+            'choices': [{
+              'message': {'role': 'assistant', 'content': result},
+              'finish_reason': 'stop',
+            }],
+          }), 200, headers: {'content-type': 'application/json'});
+        }),
+      );
+      return transcript;
+    }
+
+    await review('not a summary');
+    expect((await send('第二轮', streaming: false))['success'], isTrue);
+    expect(jsonEncode(payloads.last['messages']), contains('retained-marker-0!'));
+
+    await db.setKV('job_lease_chat_memory_cache-bot', '0');
+    final transcript = await review('{"needUpdate":false,"actions":[]}');
+    expect(transcript, contains('retained-marker-7!'));
+    expect(transcript, isNot(contains('retained-marker-8!')));
+    expect((await send('第三轮', streaming: false))['success'], isTrue);
+    final last = jsonEncode(payloads.last['messages']);
+    expect(last, isNot(contains('retained-marker-7!')));
+    expect(last, contains('retained-marker-8!'));
+    expect(last, contains('retained-marker-11!'));
+    expect(await db.queryMessages('cache-bot'), hasLength(12));
   });
   test(
       'streaming tools preserve request mode, prefix and raw assistant protocol',

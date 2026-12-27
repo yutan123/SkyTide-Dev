@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'app_state.dart';
 import 'package:flutter/foundation.dart';
+import 'package:sqflite/sqflite.dart';
 import 'chat_event_bus.dart';
 import 'db.dart';
 import 'ops.dart';
@@ -219,7 +220,37 @@ class MessageDeliveryService {
     Map<String, dynamic> message, {
     bool notify = true,
   }) async {
-    message = await _db.insertChatMessage(message, publishEvent: false);
+    await _announce(
+      await _db.insertChatMessage(message, publishEvent: false),
+      notify: notify,
+    );
+  }
+
+  Future<List<Map<String, dynamic>>> insertReply(
+    List<Map<String, dynamic>> rows, {
+    required bool notify,
+    required Future<void> Function(Transaction, List<Map<String, dynamic>>)
+    record,
+  }) async {
+    final stored = await _db.insertChatReply(rows, record: record);
+    for (final message in stored) {
+      try {
+        await _announce(
+          message,
+          notify: notify && message['type'] != 'inner_thought',
+        );
+      } catch (error) {
+        // Notifications cannot undo a committed reply or retry its model request.
+        debugPrint('Committed reply notification failed: $error');
+      }
+    }
+    return stored;
+  }
+
+  Future<void> _announce(
+    Map<String, dynamic> message, {
+    required bool notify,
+  }) async {
     final botId = message['bot_id']?.toString();
     final messageId = message['id']?.toString();
     ChatEventBus.instance.publish(

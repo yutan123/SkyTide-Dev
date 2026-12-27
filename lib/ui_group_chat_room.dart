@@ -14,6 +14,7 @@ class _GroupChatPageState extends State<GroupChatPage>
   Map<String, Map<String, dynamic>> _bots = {};
   List<GroupMessage> _messages = [];
   final _pending = <GroupAttachment>[];
+  final _expandedMediaGroups = <String>{};
   late final _input = _GroupInputController(() => _mentionRoster);
   final _inputFocus = FocusNode();
   final _scroll = ScrollController();
@@ -267,8 +268,14 @@ class _GroupChatPageState extends State<GroupChatPage>
           allowMultiple: true,
         );
         for (final file in result?.files ?? <PlatformFile>[]) {
-          if (file.path case final path?)
-            picked.add(GroupAttachment(kind, path, file.name));
+          if (file.path case final path?) {
+            final mediaKind = isChatStillImage(path)
+                ? 'image'
+                : isVideoAttachment(path)
+                ? 'video'
+                : kind;
+            picked.add(GroupAttachment(mediaKind, path, file.name));
+          }
         }
       }
       if (!mounted || _busy || picked.isEmpty) return;
@@ -283,6 +290,7 @@ class _GroupChatPageState extends State<GroupChatPage>
   Future<void> _run({
     required String text,
     bool voice = false,
+    AudioRecognition? voiceRecognition,
     List<GroupAttachment> pending = const [],
   }) async {
     final mentions = voice
@@ -329,12 +337,41 @@ class _GroupChatPageState extends State<GroupChatPage>
                 speaker,
             ];
       token.throwIfCancelled();
-      final attachments = <GroupAttachment>[];
+      final attachments =
+          <({GroupAttachment media, AudioRecognition? audio})>[];
+      final mediaBatch = pending.isEmpty
+          ? null
+          : '${DateTime.now().microsecondsSinceEpoch}';
+      final recognitionBot = first.firstOrNull;
       for (final item in pending) {
         token.throwIfCancelled();
-        attachments.add(
-          await saveGroupAttachment(_group.id, item.kind, item.path, item.name),
+        final isAudio = item.kind == 'file' && isChatAudioFile(item.path);
+        final audio = !isAudio || recognitionBot == null || stopRequested
+            ? null
+            : await AIManager().recognizeAudio(
+                botId: recognitionBot.id,
+                audioPath: item.path,
+                cancellationToken: token,
+              );
+        if (isAudio && audio == null && !stopRequested && mounted) {
+          _notice('未能识别音频，请检查发言机器人的听觉或 STT 模型');
+        }
+        token.throwIfCancelled();
+        final live =
+            item.kind == 'image' &&
+            await ChatMotionPhoto.inspect(item.path) != null;
+        final media = await saveGroupAttachment(
+          _group.id,
+          isAudio
+              ? 'audio'
+              : live
+              ? chatLivePhotoType
+              : item.kind,
+          item.path,
+          item.name,
+          batch: mediaBatch,
         );
+        attachments.add((media: media, audio: audio));
       }
       token.throwIfCancelled();
       // Put the caption on the final attachment so explicit @ mentions still
@@ -348,7 +385,8 @@ class _GroupChatPageState extends State<GroupChatPage>
             _userName,
             '',
             DateTime.now().millisecondsSinceEpoch,
-            attachment: item,
+            attachment: item.media,
+            audioRecognition: item.audio,
           ),
         );
       }
@@ -359,7 +397,8 @@ class _GroupChatPageState extends State<GroupChatPage>
           text,
           DateTime.now().millisecondsSinceEpoch,
           mentions: mentions,
-          attachment: attachments.lastOrNull,
+          attachment: attachments.lastOrNull?.media,
+          audioRecognition: voiceRecognition ?? attachments.lastOrNull?.audio,
         ),
       );
       if (mounted && !voice) {
@@ -372,6 +411,7 @@ class _GroupChatPageState extends State<GroupChatPage>
         _notice(hasMentions ? '点名的机器人已不可用' : '群里没有可发言的机器人');
         return;
       }
+      var initialRound = true;
       await runGroupRounds(
         first: first,
         isCancelled: () => token.isCancelled,
@@ -383,6 +423,8 @@ class _GroupChatPageState extends State<GroupChatPage>
             token.cancel();
             return const <Future<GroupSpeakerReply> Function()>[];
           }
+          final currentMediaBatch = initialRound ? mediaBatch : null;
+          initialRound = false;
           return Future.wait([
             for (final member in round)
               prepareGroupSpeaker(
@@ -395,6 +437,7 @@ class _GroupChatPageState extends State<GroupChatPage>
                 voice: voice,
                 addressed: hasMentions,
                 canHandoff: current.canHandoff && !hasMentions,
+                currentMediaBatch: currentMediaBatch,
               ),
           ]);
         },
@@ -498,7 +541,7 @@ class _GroupChatPageState extends State<GroupChatPage>
     final generation = _voiceGeneration;
     final recorder = _recorder ??= AudioRecorder();
     final wasRecording = _recording;
-    String? transcript;
+    AudioRecognition? recognition;
     setState(() => _audioBusy = true);
     try {
       if (!wasRecording) {
@@ -532,31 +575,32 @@ class _GroupChatPageState extends State<GroupChatPage>
         final path = await recorder.stop();
         if (!mounted || generation != _voiceGeneration || path == null) return;
         setState(() => _recording = false);
-        final stt = _members
+        final hearing = await DBManager().getKV(hearingEnabledKey) != 'false';
+        if (!mounted || generation != _voiceGeneration) return;
+        final recognizer = _members
             .where(
-              (m) =>
-                  _bots[m.id]?['stt_model']?.toString().trim().isNotEmpty ==
-                  true,
+              (m) => audioRecognitionModelId(
+                _bots[m.id],
+                hearing: hearing,
+              ).isNotEmpty,
             )
             .firstOrNull;
-        if (stt == null) {
+        if (recognizer == null) {
           _notice('请先为至少一位群成员配置语音识别模型');
           return;
         }
         final token = AICancellationToken();
         setState(() => _request = token);
         try {
-          transcript = await AIManager().transcribeAudio(
-            botId: stt.id,
+          recognition = await AIManager().recognizeAudio(
+            botId: recognizer.id,
             audioPath: path,
             cancellationToken: token,
           );
-          if (mounted &&
-              !token.isCancelled &&
-              transcript?.trim().isNotEmpty != true) {
+          if (mounted && !token.isCancelled && recognition == null) {
             _notice('没识别到语音，可以重试或退出语音发送文字');
           }
-          if (token.isCancelled) transcript = null;
+          if (token.isCancelled) recognition = null;
         } finally {
           _request = null;
         }
@@ -572,10 +616,12 @@ class _GroupChatPageState extends State<GroupChatPage>
           if (wasRecording) _recording = false;
         });
     }
-    if (mounted &&
-        generation == _voiceGeneration &&
-        transcript?.trim().isNotEmpty == true) {
-      await _run(text: transcript!.trim(), voice: true);
+    if (mounted && generation == _voiceGeneration && recognition != null) {
+      await _run(
+        text: recognition.transcript,
+        voice: true,
+        voiceRecognition: recognition,
+      );
     }
   }
 
@@ -722,7 +768,45 @@ class _GroupChatPageState extends State<GroupChatPage>
     },
   );
 
-  Widget _bubble(GroupMessage m, GroupMessage? previous) {
+  Widget _groupMediaStack(ChatMediaRow row) {
+    final items = [
+      for (final index in row.indexes)
+        if (_messages[index].attachment case final media?)
+          ChatStackMedia(
+            id: _messages[index].id.toString(),
+            path: media.path,
+            isVideo: media.kind == 'video',
+            isLivePhoto: media.kind == chatLivePhotoType,
+          ),
+    ];
+    void expand() => setState(() => _expandedMediaGroups.add(row.groupId!));
+    return ChatMediaStack(
+      key: ValueKey(row.groupId),
+      items: items,
+      onExpand: expand,
+      onLongPress: (_) => expand(),
+      onOpen: (index) {
+        final media = items[index];
+        if (media.isLivePhoto) {
+          playChatMotionPhoto(context, media.path);
+        } else if (media.isVideo) {
+          Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => ChatVideoPlayerPage(path: media.path),
+            ),
+          );
+        } else {
+          previewChatImage(context, media.path);
+        }
+      },
+    );
+  }
+
+  Widget _bubble(
+    GroupMessage m,
+    GroupMessage? previous, {
+    ChatMediaRow? mediaGroup,
+  }) {
     final theme = TideTheme.of(context);
     final look = theme.chatLook;
     final isUser = m.isUser;
@@ -756,10 +840,12 @@ class _GroupChatPageState extends State<GroupChatPage>
           ? CrossAxisAlignment.end
           : CrossAxisAlignment.start,
       children: [
-        if (m.attachment case final media?)
+        if (mediaGroup != null)
+          _groupMediaStack(mediaGroup)
+        else if (m.attachment case final media?)
           switch (media.kind) {
             'video' => ChatVideoCard(path: media.path),
-            'file' => ChatFileBubble(
+            'file' || 'audio' => ChatFileBubble(
               documentName: media.name,
               isUser: isUser,
               onTap: () => openChatAttachment(media.path),
@@ -767,6 +853,7 @@ class _GroupChatPageState extends State<GroupChatPage>
             _ => ChatPhotoMessage(
               path: media.path,
               sticker: media.kind == 'sticker',
+              livePhoto: media.kind == chatLivePhotoType,
               hasText: m.text.isNotEmpty,
             ),
           },
@@ -808,6 +895,21 @@ class _GroupChatPageState extends State<GroupChatPage>
                         ? null
                         : _mentionSpan(context, text, local, style: style);
                   },
+          ),
+        if (m.audioRecognition case final audio?
+            when m.attachment?.kind == 'audio' && audio.transcript.isNotEmpty)
+          ChatMessageText(
+            text: audio.transcript,
+            outgoing: isUser,
+            dimParentheticals: _dimParentheticals,
+          ),
+        if (m.attachment == null &&
+            m.text.isEmpty &&
+            m.audioRecognition?.cues?.sound.isNotEmpty == true)
+          WallpaperText(
+            '语音消息（无文字转写）',
+            style: TextStyle(color: theme.textWeak, fontSize: 12),
+            secondary: true,
           ),
         for (final url in urls.take(1))
           ChatLinkPreviewCard(
@@ -932,6 +1034,16 @@ class _GroupChatPageState extends State<GroupChatPage>
   @override
   Widget build(BuildContext context) {
     final theme = TideTheme.of(context);
+    final rows = buildMediaRows(
+      _messages,
+      batchKey: (m) => m.isUser ? m.attachment?.batch : null,
+      isMedia: (m) => const {
+        'image',
+        'video',
+        chatLivePhotoType,
+      }.contains(m.attachment?.kind),
+      expandedGroups: _expandedMediaGroups,
+    );
     final speaking = _speaking ?? _proactiveService.speakerFor(_group.id);
     final ready = !_loading && !_loadFailed && !_busy && !_moreLoading;
     final floating =
@@ -1027,10 +1139,10 @@ class _GroupChatPageState extends State<GroupChatPage>
                               bottom: 6,
                             ),
                             itemCount:
-                                _messages.length +
+                                rows.length +
                                 (_messages.length >= _limit ? 1 : 0),
                             itemBuilder: (_, i) {
-                              final index = _messages.length - i - 1;
+                              final index = rows.length - i - 1;
                               return index < 0
                                   ? Center(
                                       child: TextButton(
@@ -1039,8 +1151,14 @@ class _GroupChatPageState extends State<GroupChatPage>
                                       ),
                                     )
                                   : _bubble(
-                                      _messages[index],
-                                      index > 0 ? _messages[index - 1] : null,
+                                      _messages[rows[index].indexes.last],
+                                      rows[index].firstIndex > 0
+                                          ? _messages[rows[index].firstIndex -
+                                                1]
+                                          : null,
+                                      mediaGroup: rows[index].isGroup
+                                          ? rows[index]
+                                          : null,
                                     );
                             },
                           ),

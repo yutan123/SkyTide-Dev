@@ -5,6 +5,8 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'ai.dart';
+import 'audio_recognition.dart';
+import 'db.dart';
 import 'group_chat.dart';
 import 'group_chat_store.dart';
 import 'plugin_service.dart';
@@ -31,8 +33,9 @@ Future<GroupAttachment> saveGroupAttachment(
   int groupId,
   String kind,
   String source,
-  String name,
-) async {
+  String name, {
+  String? batch,
+}) async {
   final docs = await getApplicationDocumentsDirectory();
   final root = Directory(
     p.join(docs.path, GroupChatStore.mediaDirectory, '$groupId'),
@@ -50,7 +53,7 @@ Future<GroupAttachment> saveGroupAttachment(
           : safeName,
     ),
   );
-  return GroupAttachment(kind, copy.path, name);
+  return GroupAttachment(kind, copy.path, name, batch: batch);
 }
 
 Future<Future<GroupSpeakerReply> Function()> prepareGroupSpeaker(
@@ -64,14 +67,18 @@ Future<Future<GroupSpeakerReply> Function()> prepareGroupSpeaker(
   required bool addressed,
   required bool canHandoff,
   bool proactive = false,
+  String? currentMediaBatch,
 }) async {
   try {
     final groupId = group.id;
     final turn = GroupTurn(members, budget: canHandoff ? null : 1)
       ..start(member);
+    final includeAudioCues =
+        await DBManager().getKV(hearingEnabledKey) != 'false';
     final history = await store.contextHistory(
       groupId,
       groupContextBudget(bot),
+      includeAudioCues: includeAudioCues,
     );
     final input = turn.input(
       speaker: member,
@@ -80,6 +87,7 @@ Future<Future<GroupSpeakerReply> Function()> prepareGroupSpeaker(
       voice: voice,
       initial: proactive,
       addressed: addressed,
+      includeAudioCues: includeAudioCues,
     );
     return () async {
       token.throwIfCancelled();
@@ -102,6 +110,14 @@ Future<Future<GroupSpeakerReply> Function()> prepareGroupSpeaker(
           groupAttachmentIds: {
             for (final message in history)
               if (message.attachment != null && message.id != null) message.id!,
+          },
+          currentMessageIds: {
+            if (currentMediaBatch != null)
+              for (final message in history)
+                if (message.isUser &&
+                    message.attachment?.batch == currentMediaBatch &&
+                    message.id != null)
+                  message.id.toString(),
           },
           cancellationToken: child,
         ),

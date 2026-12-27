@@ -1095,7 +1095,11 @@ class PluginService {
     if (message.cardJson case final card?) 'card': jsonDecode(card),
     'timestamp': message.time,
     if (message.attachment case final media?)
-      'attachment': {'kind': media.kind, 'name': media.name},
+      'attachment': {
+        // Keep audio attachments compatible with the existing plugin SDK.
+        'kind': media.kind == 'audio' ? 'file' : media.kind,
+        'name': media.name,
+      },
     'mentions': message.mentions.map((item) => item.memberId).toSet().toList(),
   };
 

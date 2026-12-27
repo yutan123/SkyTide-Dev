@@ -53,6 +53,11 @@ class ProactiveRequestGate {
     await _reschedule(db, botId);
   }
 
+  static Future<bool> chatInProgress(DatabaseExecutor db, String botId) async {
+    final state = await _read(db, botId);
+    return state.liveChats(DateTime.now().millisecondsSinceEpoch).isNotEmpty;
+  }
+
   static Future<bool> allowed(
       DatabaseExecutor db, String botId, String generation, String? due) async {
     final state = await _read(db, botId);

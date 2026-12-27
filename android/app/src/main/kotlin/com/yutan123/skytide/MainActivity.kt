@@ -300,6 +300,13 @@ class MainActivity: FlutterActivity() {
                     val botId = call.argument<String>("botId").orEmpty()
                     TideProactiveReplyEngine.interrupt(botId) { result.success(null) }
                 }
+                "scheduleMemoryReview" -> backgroundResult(result, "MEMORY_SCHEDULE_FAILED") {
+                    val botId = call.argument<String>("botId").orEmpty()
+                    if (botId.isNotBlank()) {
+                        check(TideMemoryReviewTasks.schedule(applicationContext, botId, call.argument<Number>("at")?.toLong()))
+                    }
+                    null
+                }
                 "synchronizeBackgroundTasks" -> backgroundResult(result, "SYNC_FAILED") {
                     TideFutureTasks.reconcile(applicationContext)
                     for (id in TideConfigReader.getEnabledBotIds(applicationContext)) {

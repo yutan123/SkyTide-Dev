@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'data_transfer.dart';
 import 'group_chat.dart';
+import 'audio_recognition.dart';
 import 'group_chat_store.dart';
 import 'group_mentions.dart';
 import 'json_records.dart';
@@ -192,7 +193,7 @@ class GroupChatTransfer {
             // Never import a raw local path or a reference into another conversation.
             attachment = mapped == original
                 ? null
-                : GroupAttachment(attachment.kind, mapped, attachment.name);
+                : attachment.withPath(mapped);
           }
           final message = GroupMessage(
             sender == null || members.contains(sender)
@@ -207,6 +208,9 @@ class GroupChatTransfer {
             ).where((mention) => members.contains(mention.memberId)).toList(),
             attachment: attachment,
             cardJson: cardJson,
+            audioRecognition: sender == null
+                ? AudioRecognition.fromStorage(row['audio_recognition_json'])
+                : null,
             sources:
                 (jsonDecode(row['sources_json'] as String? ?? '[]') as List)
                     .map((source) => Map<String, String>.from(source as Map))

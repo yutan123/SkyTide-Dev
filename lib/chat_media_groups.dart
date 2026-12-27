@@ -9,7 +9,7 @@ class ChatMediaRow {
   bool get isGroup => groupId != null;
 }
 
-final _attachmentId = RegExp(r'^m_(\d+)_(\d+)$');
+final _attachmentId = RegExp(r'^((?:import_\d+_id_)*)m_(\d+)_\d+$');
 
 String? _batchKey(Map<String, dynamic> message) {
   // Composer attachments already persist m_<turn timestamp>_<attachment index>.
@@ -17,21 +17,33 @@ String? _batchKey(Map<String, dynamic> message) {
   if (message['role'] != 'user') return null;
   final match = _attachmentId.firstMatch(message['id']?.toString() ?? '');
   if (match == null) return null;
-  return '${message['bot_id'] ?? ''}:${match.group(1)}';
+  return '${message['bot_id'] ?? ''}:${match.group(1)}${match.group(2)}';
 }
 
 List<ChatMediaRow> buildChatMediaRows(
   List<Map<String, dynamic>> messages, {
   required bool Function(Map<String, dynamic>) isMedia,
   Set<String> expandedGroups = const {},
+}) => buildMediaRows(
+  messages,
+  batchKey: _batchKey,
+  isMedia: isMedia,
+  expandedGroups: expandedGroups,
+);
+
+List<ChatMediaRow> buildMediaRows<T>(
+  List<T> messages, {
+  required String? Function(T) batchKey,
+  required bool Function(T) isMedia,
+  Set<String> expandedGroups = const {},
 }) {
   final rows = <ChatMediaRow>[];
   var index = 0;
   while (index < messages.length) {
-    final batch = _batchKey(messages[index]);
+    final batch = batchKey(messages[index]);
     var end = index + 1;
     if (batch != null) {
-      while (end < messages.length && _batchKey(messages[end]) == batch) {
+      while (end < messages.length && batchKey(messages[end]) == batch) {
         end++;
       }
     }

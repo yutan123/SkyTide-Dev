@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:skytide/db.dart';
+import 'package:skytide/media_storage_service.dart';
 
 /// Runs the application's actual sqflite SQL against isolated Python SQLite.
 /// Starts empty so DBManager runs its real onCreate and onOpen migrations.
@@ -20,6 +21,7 @@ class SqliteBridge {
   late Directory _directory;
 
   Future<void> open() async {
+    MediaStorageService.instance.setWorkerEnabledForTesting(false);
     _directory = await Directory.systemTemp.createTemp('skytide-test-');
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(_paths, (_) async => _directory.path);
@@ -91,6 +93,23 @@ for line in sys.stdin:
                 List<Object?>.from(args['arguments'] as List? ?? []),
               );
               return null;
+            case 'batch':
+              final results = <Map<String, Object?>>[];
+              for (final operation in args['operations'] as List) {
+                final value = await execute(
+                  operation['sql'] as String,
+                  List<Object?>.from(operation['arguments'] as List? ?? []),
+                );
+                if (args['noResult'] == true) continue;
+                final result = switch (operation['method']) {
+                  'insert' => (value as Map)['changes'] == 0 ? -1 : value['id'],
+                  'update' => (value as Map)['changes'],
+                  'query' => value,
+                  _ => null,
+                };
+                results.add({'result': result});
+              }
+              return args['noResult'] == true ? null : results;
             case 'insert':
             case 'update':
               final result =
@@ -99,7 +118,8 @@ for line in sys.stdin:
                         List<Object?>.from(args['arguments'] as List? ?? []),
                       )
                       as Map;
-              if (call.method == 'insert') return result['id'];
+              if (call.method == 'insert')
+                return result['changes'] == 0 ? -1 : result['id'];
               if (call.method == 'update') return result['changes'];
               return null;
             default:
@@ -133,5 +153,6 @@ for line in sys.stdin:
     await _replies.cancel();
     await _process.exitCode;
     await _directory.delete(recursive: true);
+    MediaStorageService.instance.setWorkerEnabledForTesting(true);
   }
 }

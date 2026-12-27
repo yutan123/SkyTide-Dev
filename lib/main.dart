@@ -13,6 +13,7 @@ import 'native_background_coordinator.dart';
 import 'bot_vital_signs_service.dart';
 import 'built_in_skill_loader.dart';
 import 'dart:async';
+import 'world_book_service.dart';
 import 'package:path_provider/path_provider.dart';
 import 'link_preview_service.dart';
 import 'dart:ui';
@@ -134,6 +135,7 @@ Future<void> _startBackgroundServices() async {
         }),
   );
   unawaited(CognitionReviewService.instance.runDue());
+  unawaited(WorldBookService.instance.runDue(refreshAlarms: true));
   Timer.periodic(const Duration(minutes: 1), (_) {
     unawaited(LinkPreviewService.instance.pruneDiskCache());
     unawaited(AutoBackupService.runDue());
@@ -145,6 +147,7 @@ Future<void> _startBackgroundServices() async {
       ),
     );
     unawaited(CognitionReviewService.instance.runDue());
+    unawaited(WorldBookService.instance.runDue(refreshAlarms: true));
   });
   Timer.periodic(const Duration(minutes: 2), (_) {
     unawaited(_runDeviceEventTriggeredReply());
@@ -362,6 +365,7 @@ void onStart(ServiceInstance service) async {
           await db.getKV('persistent_notification') == 'true' ||
           await db.getKV('external_api_enabled') == 'true';
       if (!keepRunning) {
+        await WorldBookService.instance.runDue();
         await runTask('vital_signs', BotVitalSignsService.instance.runDue);
         await dailyTasks();
         await runTask(
@@ -420,6 +424,7 @@ void onStart(ServiceInstance service) async {
       }
 
       unawaited(dailyTasks());
+      unawaited(WorldBookService.instance.runDue());
       await runTask('vital_signs', BotVitalSignsService.instance.runDue);
       await runTask('schedule_generation', _generateMissingLifeSchedules);
       await runTask(
@@ -930,6 +935,7 @@ class _SkyTideAppState extends State<SkyTideApp> with WidgetsBindingObserver {
       unawaited(OtaUpdate.checkOncePerDay());
       unawaited(DiaryService.instance.catchUp());
       unawaited(CognitionReviewService.instance.runDue());
+      unawaited(WorldBookService.instance.runDue(refreshAlarms: true));
       unawaited(McpConnectionService.instance.connectAuto());
     }
   }

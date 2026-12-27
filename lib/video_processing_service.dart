@@ -15,8 +15,9 @@ class VideoProcessingService {
   /// 获取视频时长（秒）
   Future<double> getVideoDuration(String videoPath) async {
     try {
-      final session = await FFprobeKit.getMediaInformation(videoPath)
-          .timeout(const Duration(seconds: 30));
+      final session = await FFprobeKit.getMediaInformation(
+        videoPath,
+      ).timeout(const Duration(seconds: 30));
       final info = session.getMediaInformation();
       final duration = double.tryParse(info?.getDuration() ?? '');
       if (duration != null && duration.isFinite && duration > 0)
@@ -52,11 +53,7 @@ class VideoProcessingService {
       );
     } else {
       // >5分钟：预览模式，前5帧
-      return VideoFrameConfig(
-        frameCount: 5,
-        interval: 8.0,
-        isPreview: true,
-      );
+      return VideoFrameConfig(frameCount: 5, interval: 8.0, isPreview: true);
     }
   }
 
@@ -69,13 +66,12 @@ class VideoProcessingService {
     int targetWidth = 854, // 480p宽度
   }) async {
     final tempDir = await getTemporaryDirectory();
-    final outputDir = Directory(
-        '${tempDir.path}/video_frames_${DateTime.now().millisecondsSinceEpoch}');
-    await outputDir.create(recursive: true);
+    final outputDir = await tempDir.createTemp('video_frames_');
 
     final framePaths = <String>[];
-    final interval =
-        duration > 300 && previewLongVideo ? 8.0 : duration / frameCount;
+    final interval = duration > 300 && previewLongVideo
+        ? 8.0
+        : duration / frameCount;
 
     try {
       // Bound concurrent decoders to avoid overwhelming mobile devices.
@@ -90,7 +86,8 @@ class VideoProcessingService {
               final session = await FFmpegKit.execute(command);
               final returnCode = await session.getReturnCode();
               if (ReturnCode.isSuccess(returnCode) &&
-                  await File(outputPath).exists()) return outputPath;
+                  await File(outputPath).exists())
+                return outputPath;
               final partial = File(outputPath);
               if (await partial.exists()) await partial.delete();
               return null;
@@ -117,8 +114,8 @@ class VideoProcessingService {
     String? pendingOutput;
     try {
       final tempDir = await getTemporaryDirectory();
-      final outputPath =
-          '${tempDir.path}/video_audio_${DateTime.now().millisecondsSinceEpoch}.wav';
+      final outputDir = await tempDir.createTemp('video_audio_');
+      final outputPath = '${outputDir.path}/track.wav';
       pendingOutput = outputPath;
 
       final command =
@@ -131,8 +128,6 @@ class VideoProcessingService {
         // 检查文件大小，如果太小可能没有音频
         final fileSize = await File(outputPath).length();
         if (fileSize < 1024) {
-          await File(outputPath).delete();
-          pendingOutput = null;
           return null;
         }
         pendingOutput = null;
@@ -157,8 +152,12 @@ class VideoProcessingService {
         if (await file.exists()) {
           await file.delete();
         }
-        // 如果是帧图片，也删除父目录
-        if (path.contains('video_frames_')) {
+        // Each extraction owns its temporary directory, even in a group round.
+        if (file.parent.uri.pathSegments.any(
+          (segment) =>
+              segment.startsWith('video_frames_') ||
+              segment.startsWith('video_audio_'),
+        )) {
           final dir = file.parent;
           if (await dir.exists()) {
             await dir.delete(recursive: true);

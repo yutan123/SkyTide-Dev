@@ -103,6 +103,9 @@ class FullBackupService {
               'call_sessions',
               'voice_call_records',
               'chat_history',
+              'chat_memory_messages',
+              'chat_memory_turns',
+              'chat_memory_state',
               GroupChatStore.messagesTable,
               GroupChatStore.groupsTable,
             ],
@@ -171,6 +174,16 @@ class FullBackupService {
               where: "substr(key, 1, 12) = ?",
               whereArgs: ['auto_backup_'],
             );
+            await copy.delete(
+              'kv_store',
+              where: "key GLOB 'job_lease_chat_memory_*'",
+            );
+            if (!selection.contains('chat')) {
+              await copy.delete(
+                'kv_store',
+                where: "key GLOB 'memory_review_cursor_*'",
+              );
+            }
           }
           // Read only retained records to decide which document files to include.
           if (selection.contains('media')) {

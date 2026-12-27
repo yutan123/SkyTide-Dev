@@ -1,4 +1,5 @@
 import 'group_chat_store.dart';
+import 'audio_recognition.dart';
 import 'bot_state.dart';
 import 'chat_look.dart';
 import 'tide_glass_tuning.dart';
@@ -8,6 +9,7 @@ import 'plugin_failure_store.dart';
 import 'model_credentials.dart';
 import 'user_profile_changes.dart';
 import 'proactive_request_gate.dart';
+import 'chat_memory_store.dart';
 import 'tool_bot_scope.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'native_background_coordinator.dart';
@@ -307,7 +309,7 @@ class DBManager {
       );
       if (result.isEmpty) return true;
       final stored = int.tryParse(result.first['value']?.toString() ?? '') ?? 0;
-      return stored < 37; // 37：添加独立的回复显示元数据
+      return stored < 38; // 38：添加听觉模型和语音识别线索
     } catch (_) {
       return true; // kv_store 不存在时需要修复
     }
@@ -322,7 +324,7 @@ class DBManager {
       ''');
       await db.insert('kv_store', {
         'key': 'schema_repair_version',
-        'value': '37',
+        'value': '38',
       }, conflictAlgorithm: ConflictAlgorithm.replace);
     } catch (error) {
       print('[db] mark schema repaired failed: $error');
@@ -372,6 +374,7 @@ class DBManager {
         'avatar': 'TEXT',
         'chat_model': 'TEXT',
         'stt_model': 'TEXT',
+        hearingModelColumn: 'TEXT',
         'tts_model': 'TEXT',
         'video_model': 'TEXT',
         'max_tokens': 'INTEGER',
@@ -398,6 +401,7 @@ class DBManager {
         'reply_group_id': 'TEXT',
         'sources_json': 'TEXT',
         ReplyDisplayMetadata.column: 'TEXT',
+        audioCuesColumn: 'TEXT',
         'timestamp': 'INTEGER',
         'inner_thought': 'TEXT',
         'call_id': 'TEXT',
@@ -521,6 +525,7 @@ class DBManager {
       },
       onOpen: (db) async {
         await GroupChatStore.ensureSchema(db);
+        await ChatMemoryStore.ensureSchema(db);
         await db.execute(PluginFailureStore.schema);
         await db.execute(PluginFailureStore.index);
         await _createSkillTables(db);
@@ -1937,6 +1942,20 @@ class DBManager {
     await _publishMessageEvent(id, ChatEventType.updated);
   }
 
+  Future<void> updateAudioRecognition(
+    String id,
+    AudioRecognition result,
+  ) async {
+    final db = await database;
+    await db.update(
+      'chat_history',
+      {'content': result.transcript, audioCuesColumn: result.cues?.encode()},
+      where: "id = ? AND role = 'user' AND type = 'audio'",
+      whereArgs: [id],
+    );
+    await _publishMessageEvent(id, ChatEventType.updated);
+  }
+
   Future<void> updateMessageSources(
     String id,
     List<Map<String, String>> sources,
@@ -2022,42 +2041,7 @@ class DBManager {
   }) async {
     final db = await database;
     await db.transaction((txn) async {
-      if (msg['role'] == 'user' && msg['bot_id'] != null) {
-        await ProactiveRequestGate.userActivity(txn, msg['bot_id'].toString());
-      }
-      final path = msg['file_path'];
-      if (path is String) {
-        final aliases = await txn.query(
-          'media_storage_jobs',
-          columns: ['target'],
-          where: "source = ? AND state IN ('cleanup', 'done')",
-          whereArgs: [path],
-        );
-        if (aliases.isNotEmpty && aliases.first['target'] is String) {
-          msg = {...msg, 'file_path': aliases.first['target']};
-        }
-      }
-
-      await txn.insert(
-        'chat_history',
-        msg,
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-      await MediaStorageService.enqueue(txn, msg);
-      if (!ChatEventBus.instance.foregroundOwner) {
-        await txn.insert('foreground_message_events', {
-          'message_id': msg['id'],
-        }, conflictAlgorithm: ConflictAlgorithm.ignore);
-      }
-      final timestamp =
-          (msg['timestamp'] as num?)?.toInt() ??
-          DateTime.now().millisecondsSinceEpoch;
-      await txn.update(
-        'bots',
-        {'last_msg_time': timestamp},
-        where: 'id = ?',
-        whereArgs: [msg['bot_id']],
-      );
+      msg = await _insertChatRow(txn, msg);
     });
     MediaStorageService.instance.kick();
     if (publishEvent) {
@@ -2070,6 +2054,69 @@ class DBManager {
         ),
       );
     }
+    return Map<String, dynamic>.from(msg);
+  }
+
+  Future<List<Map<String, dynamic>>> insertChatReply(
+    List<Map<String, dynamic>> rows, {
+    required Future<void> Function(Transaction, List<Map<String, dynamic>>)
+    record,
+  }) async {
+    final db = await database;
+    final stored = await db.transaction((txn) async {
+      final stored = [for (final row in rows) await _insertChatRow(txn, row)];
+      await record(txn, stored);
+      return stored;
+    });
+    MediaStorageService.instance.kick();
+    return stored;
+  }
+
+  Future<Map<String, dynamic>> _insertChatRow(
+    Transaction txn,
+    Map<String, dynamic> msg,
+  ) async {
+    if (msg['role'] == 'user' && msg['bot_id'] != null) {
+      await ProactiveRequestGate.userActivity(txn, msg['bot_id'].toString());
+      await ChatMemoryStore.noteUserActivity(
+        txn,
+        msg['bot_id'].toString(),
+        DateTime.now().millisecondsSinceEpoch,
+      );
+    }
+    final path = msg['file_path'];
+    if (path is String) {
+      final aliases = await txn.query(
+        'media_storage_jobs',
+        columns: ['target'],
+        where: "source = ? AND state IN ('cleanup', 'done')",
+        whereArgs: [path],
+      );
+      if (aliases.isNotEmpty && aliases.first['target'] is String) {
+        msg = {...msg, 'file_path': aliases.first['target']};
+      }
+    }
+
+    await txn.insert(
+      'chat_history',
+      msg,
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    await MediaStorageService.enqueue(txn, msg);
+    if (!ChatEventBus.instance.foregroundOwner) {
+      await txn.insert('foreground_message_events', {
+        'message_id': msg['id'],
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+    }
+    final timestamp =
+        (msg['timestamp'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
+    await txn.update(
+      'bots',
+      {'last_msg_time': timestamp},
+      where: 'id = ?',
+      whereArgs: [msg['bot_id']],
+    );
     return Map<String, dynamic>.from(msg);
   }
 
@@ -2141,6 +2188,7 @@ class DBManager {
         if (path.isNotEmpty &&
             const {
               'image',
+              'live_photo',
               'video',
               'audio',
               'document',
@@ -2213,7 +2261,11 @@ class DBManager {
     }
   }
 
-  Future<void> _deleteChatRows(String where, List<Object?> args) async {
+  Future<void> _deleteChatRows(
+    String where,
+    List<Object?> args, {
+    String? resetMemoryFor,
+  }) async {
     final db = await database;
     await db.transaction((txn) async {
       final rows = await txn.query(
@@ -2244,6 +2296,8 @@ class DBManager {
         );
       }
       await txn.delete('chat_history', where: where, whereArgs: args);
+      if (resetMemoryFor != null)
+        await ChatMemoryStore.clear(txn, resetMemoryFor);
     });
     MediaStorageService.instance.kick();
   }
@@ -2303,7 +2357,7 @@ class DBManager {
   }
 
   Future<void> clearChatHistory(String botId) async {
-    await _deleteChatRows('bot_id = ?', [botId]);
+    await _deleteChatRows('bot_id = ?', [botId], resetMemoryFor: botId);
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload();
     final history = prefs.getStringList('video_history_$botId') ?? [];
@@ -2805,6 +2859,9 @@ class DBManager {
             'reply_group_id': item['reply_group_id'],
             'sources_json': item['sources_json'],
             ReplyDisplayMetadata.column: item[ReplyDisplayMetadata.column],
+            audioCuesColumn: AudioCues.fromStorage(
+              item[audioCuesColumn],
+            )?.encode(),
             'timestamp': timestamp,
           });
           count++;

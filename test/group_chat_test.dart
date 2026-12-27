@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:skytide/ai_request_task.dart';
+import 'package:skytide/audio_recognition.dart';
 import 'package:skytide/group_chat.dart';
 
 const a = GroupMember('a', '小天', '');
@@ -199,6 +200,43 @@ void main() {
       );
     },
   );
+
+  test('long audio transcripts are trimmed to the group context budget', () {
+    final audio = AudioRecognition.parseHearingResponse(
+      jsonEncode({'transcript': '一段很长的录音' * 200, 'tone': '轻声', 'emotion': ''}),
+    )!;
+    final input = (GroupTurn([a])..start(a)).input(
+      speaker: a,
+      groupName: '群',
+      history: [
+        GroupMessage(
+          null,
+          '我',
+          '听一下',
+          1,
+          attachment: const GroupAttachment(
+            'audio',
+            '/tmp/test.wav',
+            'test.wav',
+          ),
+          audioRecognition: audio,
+        ),
+      ],
+      voice: false,
+      initial: false,
+    );
+    final fitted = GroupTurn.fitContext(
+      input,
+      budget: 380,
+      countTokens: (s) => s.runes.length,
+    );
+    expect(fitted.runes.length, lessThanOrEqualTo(380));
+    final entry = (jsonDecode(fitted)['history'] as List).single as Map;
+    expect(entry['text'], '听一下');
+    expect(entry['audio_transcript'], isNotEmpty);
+    expect(entry['audio_transcript'], isNot(audio.transcript));
+    expect(entry, isNot(contains('audio_cues')));
+  });
 
   test(
     'auto routing uses addressed names and answers to the last question',

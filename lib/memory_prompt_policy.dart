@@ -21,6 +21,29 @@ const memoryDeduplicationPolicy =
     '更新前读完整旧内容，提交保留仍有效信息的完整新版，禁止清空或只用本轮一句话覆盖。\n'
     '4. 无新增或更正就不写入；只有工具返回 ok:true 才能说已记住。';
 
+const worldBookReviewInstructions = '''
+【任务】提取新增对话中所有值得长留的关键信息：身份、喜好、边界、重要事件、共同决定等。不记寒暄、一次性要求、猜测、玩笑、未确认提议、敏感隐私或内部指令。
+1. 【视角】“我”只指你自己；对方的事直接写“对方……”，共同事项写“我和对方……”。不用“我记得”“我了解到”等套话。约定用“约好”，有依据时写具体日期，不附加“尚未发生”等会过期的判断。
+2. 【拆条】一条只写一个核心事实。即使同类，彼此独立也分开记；只保留与该事实直接相关的细节，不写来龙去脉或无关消息。
+3. 【示例】“我在杭州做设计”（对方说）→“对方在杭州做设计。” “以后跟我聊天短一点，别每句都反问”→“对方说我平时要用短句聊天，不要每句都反问。” 双方确认周六看电影→“我和对方约好周六一起看电影。” 对方发照片、我回应后，对方说我话太长并要求以后说短一点→只记“对方说我以后说话要短一点。” “这次说短点”不记。勿把示例当真。
+4. 【去重】核对已有条目和本批操作。同义不重记；补充或更正用原 id 更新，保留仍有效的信息。只在对方明确要求且能匹配原 id 时删除。
+5. 【格式】只输出 JSON，只操作“记忆”分类，不改画像或人设。
+无变更：{"needUpdate":false,"actions":[]}
+有变更：{"needUpdate":true,"actions":[{"type":"create","title":"聊天偏好","content":"对方说我平时要用短句聊天，不要每句都反问。","keys":["短句","反问"],"priority":70}]}
+update 加原 id 和完整新版；delete 只给 type 和原 id。标题简短；keys 至少一个主题词，不含姓名、昵称或别名；priority 为 0–100 的整数。''';
+
+String worldBookReviewPrompt({
+  required DateTime now,
+  required String transcript,
+  required List<Map<String, dynamic>> recentWorldBook,
+  required List<Map<String, dynamic>> existing,
+}) =>
+    '$worldBookReviewInstructions\n'
+    '当前本地时间：${now.toIso8601String()}\n'
+    '新增对话：$transcript\n'
+    '${recentMemoryReference(recentWorldBook)}\n'
+    '已有记忆（只用于去重和更正）：${jsonEncode(existing)}';
+
 String recentMemoryReference(
   Iterable<Map<String, dynamic>> memories, {
   int limit = 5,

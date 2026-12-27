@@ -1,10 +1,49 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:skytide/ai_request_task.dart';
 import 'package:skytide/memory_prompt_policy.dart';
 import 'package:skytide/memory_retrieval_policy.dart';
 import 'package:skytide/proactive_contact.dart';
 import 'package:skytide/cognition_review.dart';
 
 void main() {
+  test(
+    'world book review teaches durable facts and valid deduplicated output',
+    () {
+      final prompt = worldBookReviewPrompt(
+        now: DateTime(2026, 12, 28),
+        transcript: '[{"role":"user","content":"以后说短一点"}]',
+        recentWorldBook: [
+          {'id': 'boundary', 'category': '规则', 'content': '不要催回复'},
+        ],
+        existing: [
+          {'id': 'old', 'category': '记忆', 'content': '我记得，对方喜欢短句。'},
+        ],
+      );
+      expect(prompt, contains('身份、喜好、边界、重要事件、共同决定'));
+      expect(prompt, contains('“我”只指你自己'));
+      expect(prompt, contains('“这次说短点”不记'));
+      expect(prompt, contains('用原 id 更新'));
+      expect(prompt, contains('即使同类，彼此独立也分开记'));
+      expect(prompt, contains('我和对方约好周六一起看电影。'));
+      expect(prompt, contains('只记“对方说我以后说话要短一点。”'));
+      expect(prompt, contains('新增对话：[{"role":"user","content":"以后说短一点"}]'));
+      expect(prompt, contains('不要催回复'));
+      expect(prompt, contains('"id":"old"'));
+      final example = prompt
+          .split('\n')
+          .singleWhere((line) => line.startsWith('有变更：'))
+          .substring('有变更：'.length);
+      final action = validateMemoryReview(jsonDecode(example), []).single;
+      expect(action['content'], '对方说我平时要用短句聊天，不要每句都反问。');
+      expect(
+        internalTaskSystemPrompt(AIRequestTask.memoryReview, {}),
+        contains('以机器人第一人称记录'),
+      );
+    },
+  );
+
   test('proactive rules select latest five first and omit overlaps', () {
     final rows = [
       for (var i = 10; i >= 1; i--)

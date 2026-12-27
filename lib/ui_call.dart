@@ -17,6 +17,7 @@ import 'tide_button_feedback.dart';
 import 'tide_appearance_surface.dart';
 import 'ui_components.dart';
 import 'ai.dart';
+import 'audio_recognition.dart';
 import 'app_log_service.dart';
 import 'db.dart';
 import 'video_call_overlay.dart';
@@ -34,7 +35,7 @@ enum CallFlowState {
   failed,
 }
 
-/// 全屏语音通话界面；通过 AIManager 串联 STT、聊天和 TTS。
+/// 全屏语音通话界面；通过 AIManager 串联语音识别、聊天和 TTS。
 class CallPage extends StatefulWidget {
   final Map<String, dynamic> bot;
   final bool hasStt;
@@ -97,8 +98,6 @@ class _CallPageState extends State<CallPage>
   /// 是否启用分贝打断（仅机器人说话期间监听用户是否插话）。
   bool _vadActive = false;
 
-  /// STT/TTS 实际配置的 provider ID
-  String _sttProviderId = '';
   String _ttsProviderId = '';
 
   /// STT/TTS 自动检测状态
@@ -503,49 +502,45 @@ class _CallPageState extends State<CallPage>
         _caption = '正在识别语音…';
       });
     }
-    AppLogService.instance.add('VOICE_CALL', 'STT 开始：${_recordingPath!}');
+    AppLogService.instance.add('VOICE_CALL', '开始识别语音');
     try {
       final token = _beginTurn();
       if (_ending) return;
-      AppLogService.instance.add(
-        'VOICE_CALL',
-        '调用 AIManager.transcribeAudio，超时45秒',
-      );
-      final text = await AIManager()
-          .transcribeAudio(
+      final result = await AIManager()
+          .recognizeAudio(
             botId: widget.bot['id'].toString(),
             audioPath: _recordingPath!,
             cancellationToken: token,
           )
-          .timeout(const Duration(seconds: 45));
+          .timeout(
+            const Duration(seconds: 50),
+            onTimeout: () {
+              token.cancel();
+              return null;
+            },
+          );
       if (_ending) return;
-      AppLogService.instance.add(
-        'VOICE_CALL',
-        'STT 返回：${text == null
-            ? 'null'
-            : text.isEmpty
-            ? '空字符串'
-            : '长度 ${text.trim().length}'}',
-      );
-      if (text == null || text.trim().isEmpty) {
+      if (result == null) {
         AppLogService.instance.add(
           'VOICE_CALL',
-          '❌ STT 返回空文本，可能原因：\n  1. 录音文件损坏\n  2. STT 服务配置错误\n  3. 音频格式不支持\n  4. 网络请求失败',
+          '语音识别未返回有效转写或声音描述，请检查当前模型配置和录音',
         );
         if (mounted) {
           setState(() {
             _flowState = CallFlowState.failed;
-            _caption =
-                '没有识别到有效语音。请检查：\n1. STT 模型是否配置\n2. 麦克风是否正常工作\n3. 录音文件：${_recordingPath!}';
+            _caption = '没有识别到有效语音，请检查语音识别模型或麦克风。';
           });
         }
         return;
       }
-      AppLogService.instance.add(
-        'VOICE_CALL',
-        'STT 成功，文本长度 ${text.trim().length}',
+      token.throwIfCancelled();
+      final heard = result.cues?.sound ?? '';
+      final text = result.transcript.isEmpty
+          ? '【声音识别：$heard】'
+          : result.transcript;
+      _transcript.add(
+        result.transcript.isEmpty ? text : '用户：${result.transcript}',
       );
-      _transcript.add('用户：${text.trim()}');
       _appendMessage(text, isUser: true);
 
       if (_ending) return;
@@ -559,7 +554,11 @@ class _CallPageState extends State<CallPage>
       }
       AppLogService.instance.add('VOICE_CALL', 'AI 请求开始');
 
-      await _completeCallTurn(text, List<String>.of(_speechFrames), token);
+      await _completeCallTurn(
+        result.modelText,
+        List<String>.of(_speechFrames),
+        token,
+      );
     } on AICancelledException {
       return;
     } catch (error) {
@@ -947,25 +946,27 @@ class _CallPageState extends State<CallPage>
     // 先用入口传入的判定渲染，避免异步读取前闪现"配置语音模型"
     _hasStt = widget.hasStt;
     _hasTts = widget.hasTts;
-    // 再从数据库读取最新的 STT/TTS 配置。
-    _loadSttTtsConfig();
+    // 再从数据库读取最新的语音识别与 TTS 配置。
+    _loadVoiceModels();
   }
 
-  Future<void> _loadSttTtsConfig() async {
+  Future<void> _loadVoiceModels() async {
     final botId = widget.bot['id']?.toString() ?? '';
-    final bot = await DBManager().getBotById(botId);
-    _sttProviderId = bot?['stt_model']?.toString().trim() ?? '';
+    final db = DBManager();
+    final bot = await db.getBotById(botId);
+    final hearing = await db.getKV(hearingEnabledKey) != 'false';
+    final recognitionId = audioRecognitionModelId(bot, hearing: hearing);
     _ttsProviderId = bot?['tts_model']?.toString().trim() ?? '';
 
     if (!mounted) return;
     setState(() {
-      _hasStt = _sttProviderId.isNotEmpty;
+      _hasStt = recognitionId.isNotEmpty;
       _hasTts = _ttsProviderId.isNotEmpty;
     });
 
     AppLogService.instance.add(
       'VOICE_CALL',
-      '通话初始化：STT=${_hasStt ? _sttProviderId : '不可用'}，TTS=${_hasTts ? _ttsProviderId : '不可用'}',
+      '通话初始化：${hearing ? '听觉模型' : 'STT'}=${_hasStt ? recognitionId : '不可用'}，TTS=${_hasTts ? _ttsProviderId : '不可用'}',
     );
 
     if (_hasStt && mounted) {

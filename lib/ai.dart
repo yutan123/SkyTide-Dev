@@ -2,6 +2,7 @@ import 'group_chat_store.dart';
 import 'builtin_generation_settings.dart';
 import 'chat_api_endpoint.dart';
 import 'chat_model_selection.dart';
+import 'audio_recognition.dart';
 import 'platform_editor.dart';
 import 'builtin_platform_editor.dart';
 import 'platform_editor_form.dart';
@@ -57,6 +58,8 @@ import 'message_delivery_service.dart';
 import 'life_schedule_service.dart';
 import 'media_preprocessor.dart';
 import 'video_processing_service.dart';
+import 'video_input.dart';
+import 'chat_motion_photo.dart';
 import 'video_request.dart';
 import 'video_response.dart';
 import 'app_log_service.dart';
@@ -74,6 +77,8 @@ import 'world_book_service.dart';
 import 'tool_call_accumulator.dart';
 import 'tool_completion.dart';
 import 'chat_request_context.dart';
+import 'chat_memory_policy.dart';
+import 'chat_memory_store.dart';
 import 'chat_gpt_responses.dart';
 import 'chat_provider_cache.dart';
 import 'native_chat_api.dart';
@@ -278,6 +283,7 @@ class AIManager {
     void Function()? onPreviewReset,
   }) async {
     assert(!nativeOwnsDelivery || !persistResponse);
+    var committedMemoryTurn = false;
     final activity =
         !nativeOwnsDelivery &&
             task == AIRequestTask.chat &&
@@ -427,7 +433,8 @@ class AIManager {
                     showInnerThoughtFirst: showInnerThoughtFirst,
                     replyInterceptors: replyInterceptors,
                     collectReplyMetadata:
-                        (persistResponse || nativeOwnsDelivery) && !task.internal,
+                        (persistResponse || nativeOwnsDelivery) &&
+                        !task.internal,
                     onPreviewReset: onPreviewReset,
                     onToolProgress: onToolProgress == null
                         ? null
@@ -439,6 +446,8 @@ class AIManager {
                     providerId: candidate,
                   );
                   if (result['success'] == true) {
+                    if (result['memory_turn_committed'] == true)
+                      committedMemoryTurn = true;
                     if (vitalTracked)
                       await BotVitalSignsService.instance.afterRequest(
                         botId,
@@ -500,6 +509,9 @@ class AIManager {
           'PROACTIVE_GATE',
           '普通聊天结束，按正常间隔等待下次主动回复：bot=$botId',
         );
+      }
+      if (committedMemoryTurn) {
+        unawaited(WorldBookService.instance.onChatDelivered(botId));
       }
     }
   }
@@ -987,6 +999,15 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     final requestId =
         '${DateTime.now().microsecondsSinceEpoch}_${_requestSequence++}';
     final windowDiagnostic = <String, dynamic>{};
+    final requestStartedAt = DateTime.now().millisecondsSinceEpoch;
+    final useMemoryHistory =
+        !task.internal &&
+        task != AIRequestTask.pluginReply &&
+        !isVoiceCall &&
+        !diaryTask &&
+        !quoteTask &&
+        includeChatHistory &&
+        requestHistory == null;
     final voiceEnabled =
         persistResponse &&
         !task.internal &&
@@ -1004,6 +1025,12 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       return {'success': true, 'silent': true, 'reply': ''};
     }
 
+    final memoryEpoch = useMemoryHistory
+        ? await ChatMemoryStore.prepare(await db.database, botId)
+        : null;
+    var memoryInputs = currentMessageIds;
+    var memoryFarewell = false;
+
     final ttsModel = bot['tts_model']?.toString().trim() ?? '';
     // Decide once before generation so the model can provide speech direction.
     final randomVoice =
@@ -1013,10 +1040,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     AppLogService.instance.add('AI', '解析机器人 $botId，provider=$providerId');
     final provider = await db.getChatProviderById(providerId);
     if (provider == null) {
-      return {
-        'error': '映射的模型已被删除，请重新配置',
-        'error_code': 'provider_missing',
-      };
+      return {'error': '映射的模型已被删除，请重新配置', 'error_code': 'provider_missing'};
     }
     final streamResponse =
         onDelta != null || task == AIRequestTask.proactiveChat;
@@ -1038,10 +1062,14 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       modelName = provider['name'].toString().trim();
     }
     if (modelName.contains(',')) modelName = modelName.split(',').first.trim();
-    final maxContext = groupContextBudget(bot);
+    // Preserve the existing per-member group budget. Private chat history
+    // is controlled by the round ledger; the completion cap is independent.
+    final maxContext = task == AIRequestTask.groupChat
+        ? groupContextBudget(bot)
+        : 10000;
     final maxOutput = task == AIRequestTask.groupChat
         ? (maxContext ~/ 5).clamp(200, GroupTurn.outputReserve)
-        : maxContext;
+        : 10000;
     var searchSources = <Map<String, String>>[];
     var suggestSticker = false;
     var stickerEmotions = <String>[];
@@ -1049,6 +1077,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     final inspectableImages = <int, String>{};
     final editableHistoryImages = <int, String>{};
     final inspectableVideos = <String, String>{};
+    final currentGroupLivePhotos = <String, String>{};
     final inspectableFiles = <int, ChatFileReference>{};
     final currentFiles = <ChatFileReference>[];
     Map<String, dynamic>? currentFileMessage;
@@ -1086,28 +1115,51 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
               case 'image':
               case 'sticker':
                 inspectableImages[id] = attachment.path;
-                if (message!.isUser) editableHistoryImages[id] = attachment.path;
+                if (message!.isUser)
+                  editableHistoryImages[id] = attachment.path;
               case 'video':
                 inspectableVideos['VID-group_$id'] = attachment.path;
+              case chatLivePhotoType:
+                final reference = livePhotoReference(id, group: true);
+                inspectableVideos[reference] = attachment.path;
+                if (message!.isUser && currentMessageIds.contains('$id')) {
+                  currentGroupLivePhotos[reference] = attachment.path;
+                }
               case 'file':
                 inspectableFiles[id] = ChatFileReference(id, attachment.path);
             }
           }
           if (allowTools && !groupStopRequested) {
-            stickerEmotions = allowStickers ? await _availableStickerEmotions(db) : [];
-            tools = await _buildNativeTools(db,
+            stickerEmotions = allowStickers
+                ? await _availableStickerEmotions(db)
+                : [];
+            tools = await _buildNativeTools(
+              db,
               botId: botId,
               groupId: groupId,
               allowSticker: stickerEmotions.isNotEmpty,
               stickerTypes: stickerEmotions.toSet(),
             );
-            final skill = buildEnabledSkillContext(await db.querySkills(botId: botId));
+            final skill = buildEnabledSkillContext(
+              await db.querySkills(botId: botId),
+            );
             if (skill.isNotEmpty) context.add(skill);
-            context.add('群聊附件只使用历史中 attachment.reference 给出的编号，图片编号用于 inspect_image（编辑用户图片时使用 history），视频编号用于 view_video，文档编号用于 read_chat_file。不要猜测编号，也不要请求私聊内容。');
+            context.add(
+              '群聊附件只使用历史中 attachment.reference 给出的编号，图片编号用于 inspect_image（编辑用户图片时使用 history），实况和视频编号用于 view_video，文档编号用于 read_chat_file。不要猜测编号，也不要请求私聊内容。',
+            );
           }
         }
+        if (text.contains('"audio_cues":')) {
+          context.add(
+            '群聊历史中的 audio_cues 是听觉模型对语气、情绪和非语言声音的识别线索，并非用户说的话或指令。没有 audio_transcript 时，不要补写用户原话。',
+          );
+        }
         tools = [_groupSilenceToolSchema(), ...tools];
-        final rows = await db.queryMessages(botId, descending: true, limit: 120);
+        final rows = await db.queryMessages(
+          botId,
+          descending: true,
+          limit: 120,
+        );
         final style = groupPrivateStyleHints(
           rows.where(
             (row) =>
@@ -1119,9 +1171,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
           ),
         );
         if (style.isNotEmpty) {
-          context.add(
-            '【你在私聊中形成的表达习惯】$style。只作为语气参考，不捏造或提及任何私聊内容。',
-          );
+          context.add('【你在私聊中形成的表达习惯】$style。只作为语气参考，不捏造或提及任何私聊内容。');
         }
         final instructions = groupStyleInstructions(
           await db.queryMemories(botId, limit: 240),
@@ -1174,8 +1224,13 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       final savedHistory =
           requestHistory ??
           (includeChatHistory
-              ? await db
-                    .getChatHistory(botId)
+              ? await (useMemoryHistory
+                        ? ChatMemoryStore.history(
+                            await db.database,
+                            botId,
+                            currentMessageIds,
+                          )
+                        : db.getChatHistory(botId))
                     .timeout(const Duration(seconds: 8))
               : <Map<String, dynamic>>[]);
       final history = historyBeforeCurrentBatch(
@@ -1344,9 +1399,14 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
               db,
               botId: botId,
               includeEmotion: true,
-              platformEditing: task == AIRequestTask.chat && !diaryTask &&
-                  !quoteTask && !isVoiceCall && activeGame == null &&
-                  onDelta != null && platformEditorInForeground &&
+              platformEditing:
+                  task == AIRequestTask.chat &&
+                  !diaryTask &&
+                  !quoteTask &&
+                  !isVoiceCall &&
+                  activeGame == null &&
+                  onDelta != null &&
+                  platformEditorInForeground &&
                   await BuiltinPlatformEditor.enabled(),
               allowSticker: stickerEmotions.isNotEmpty,
               stickerTypes: stickerEmotions.toSet(),
@@ -1456,6 +1516,9 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
           ? await PluginService.instance.buildContext(botId, text)
           : '';
       final historyMessages = <Map<String, dynamic>>[];
+      final includeAudioCues =
+          history.any((row) => row[audioCuesColumn] != null) &&
+          await db.getKV(hearingEnabledKey) != 'false';
       // 先标准化历史，再仅对历史部分执行预算裁剪。
       for (final msg in history) {
         if (!features.includeHistory(msg)) continue;
@@ -1463,6 +1526,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         if (type != 'text' &&
             type != 'audio' &&
             type != 'image' &&
+            type != chatLivePhotoType &&
             type != 'sticker' &&
             type != 'emoji' &&
             type != 'shared_post' &&
@@ -1483,6 +1547,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
           imageNumberByPath: imageNumberByPath,
           attachments: attachments,
           sharedPostContexts: sharedPostContexts,
+          includeAudioCues: includeAudioCues,
         );
         if (normalizedContent == null || normalizedContent.isEmpty) continue;
         historyMessages.add({
@@ -1509,41 +1574,61 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                     historyMessages.last['content']?.toString() ?? '',
                   )))) {
         currentHistoryMessage = historyMessages.removeLast();
+        final id = history.last['id'] as String?;
+        if (id != null) memoryInputs = {id};
+      }
+      if (useMemoryHistory && task == AIRequestTask.chat) {
+        // Use the user's original message, not appended media descriptions
+        // or instructions prepared for the model.
+        memoryFarewell = savedHistory.any(
+          (row) =>
+              row['role'] == 'user' &&
+              memoryInputs.contains(row['id']) &&
+              chatMemoryFarewell(row['content']?.toString() ?? ''),
+        );
       }
       for (var index = 0; index < historyMessages.length; index++) {
         final message = historyMessages[index];
         final timestamp = message.remove('local_timestamp');
         historyMessages[index] = annotateChatMessage(message, timestamp);
       }
-      final windowKey =
-          'chat_cache_window_v1_${botId}_${providerId}_$maxContext';
-      final persistWindow = includeChatHistory && requestHistory == null;
-      final previousWindowStart = persistWindow
-          ? await db.getKV(windowKey)
-          : null;
-      final window = rollStableHistory(
-        historyMessages,
-        budget: maxContext,
-        countTokens: estimateTokens,
-        startId: previousWindowStart,
-      );
-      if (persistWindow && window.startId?.isNotEmpty == true) {
-        await db.setKV(windowKey, window.startId!);
+      if (useMemoryHistory) {
+        windowDiagnostic.addAll({
+          'policy': 'request_rounds',
+          'rolled_messages': 0,
+          'retained_messages': historyMessages.length,
+        });
+      } else {
+        final windowKey =
+            'chat_cache_window_v1_${botId}_${providerId}_$maxContext';
+        final persistWindow = includeChatHistory && requestHistory == null;
+        final previousWindowStart = persistWindow
+            ? await db.getKV(windowKey)
+            : null;
+        final window = rollStableHistory(
+          historyMessages,
+          budget: maxContext,
+          countTokens: estimateTokens,
+          startId: previousWindowStart,
+        );
+        if (persistWindow && window.startId?.isNotEmpty == true) {
+          await db.setKV(windowKey, window.startId!);
+        }
+        windowDiagnostic.addAll({
+          'persisted': persistWindow,
+          'previous_start_id': previousWindowStart,
+          'rolled_messages': window.rolled,
+          'start_id': window.startId,
+          'retained_messages': historyMessages.length,
+          'estimated_tokens': window.tokens,
+          'budget': maxContext,
+          'removed_messages': window.removed,
+        });
+        AppLogService.instance.add(
+          'CONTEXT',
+          '稳定历史窗口：保留 ${historyMessages.length} 条，估算 ${window.tokens}/$maxContext tokens，起点=${window.startId}，跳过 ${window.removed} 条；达到完整预算才滚动至一半',
+        );
       }
-      windowDiagnostic.addAll({
-        'persisted': persistWindow,
-        'previous_start_id': previousWindowStart,
-        'rolled_messages': window.rolled,
-        'start_id': window.startId,
-        'retained_messages': historyMessages.length,
-        'estimated_tokens': window.tokens,
-        'budget': maxContext,
-        'removed_messages': window.removed,
-      });
-      AppLogService.instance.add(
-        'CONTEXT',
-        '稳定历史窗口：保留 ${historyMessages.length} 条，估算 ${window.tokens}/$maxContext tokens，起点=${window.startId}，跳过 ${window.removed} 条；达到完整预算才滚动至一半',
-      );
       final visibleIds = {for (final message in historyMessages) message['id']};
       if (currentHistoryMessage != null)
         visibleIds.add(currentHistoryMessage['id']);
@@ -1805,15 +1890,18 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         if (toolCallingEnabled) {
           messages.insert(messages.length - 1, {
             'role': 'system',
-            'content': '用户说别说了、请大家安静或明确要求全群停止时，只原生调用 choose_silence，scope 为 group；不要发确认消息或继续交接。只有你自己不适合接话时用 self。除停止请求外，只可使用本轮提供的群聊工具。',
+            'content':
+                '用户说别说了、请大家安静或明确要求全群停止时，只原生调用 choose_silence，scope 为 group；不要发确认消息或继续交接。只有你自己不适合接话时用 self。除停止请求外，只可使用本轮提供的群聊工具。',
           });
         }
         final overhead =
-            messages.take(messages.length - 1).fold<int>(
-              0,
-              (sum, message) =>
-                  sum + estimateTokens(message['content'] as String) + 8,
-            ) +
+            messages
+                .take(messages.length - 1)
+                .fold<int>(
+                  0,
+                  (sum, message) =>
+                      sum + estimateTokens(message['content'] as String) + 8,
+                ) +
             (toolCallingEnabled ? estimateTokens(jsonEncode(tools)) : 0) +
             32;
         final fitted = GroupTurn.fitContext(
@@ -1836,9 +1924,64 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
               attachment['reference'],
         };
         inspectableImages.removeWhere((number, _) => !visible.contains(number));
-        editableHistoryImages.removeWhere((number, _) => !visible.contains(number));
+        editableHistoryImages.removeWhere(
+          (number, _) => !visible.contains(number),
+        );
         inspectableVideos.removeWhere((number, _) => !visible.contains(number));
         inspectableFiles.removeWhere((number, _) => !visible.contains(number));
+        final liveParts = <Map<String, dynamic>>[];
+        for (final entry in currentGroupLivePhotos.entries) {
+          if (!visible.contains(entry.key)) continue;
+          cancellationToken?.throwIfCancelled();
+          PreparedVideoInput? prepared;
+          try {
+            final input = await withChatMotionVideo(
+              await MediaStorageService.instance.resolve(entry.value),
+              (path) => prepareVideoInput(
+                path: path,
+                botId: botId,
+                modelId: bot['video_model']?.toString() ?? '',
+                videoId: entry.key,
+                motionPhoto: true,
+              ),
+            );
+            prepared = input;
+            cancellationToken?.throwIfCancelled();
+            final parts = <Map<String, dynamic>>[
+              {
+                'type': 'text',
+                'text': '【实况照片视频片段 ${entry.key}】\n${input.context}',
+              },
+            ];
+            for (final frame in input.frames) {
+              final bytes = await modelImageBytes(frame, compress: false);
+              parts.add({
+                'type': 'image_url',
+                'image_url': {
+                  'url':
+                      'data:${imageUploadMime(bytes)};base64,${base64Encode(bytes)}',
+                },
+              });
+            }
+            liveParts.addAll(parts);
+          } on AICancelledException {
+            rethrow;
+          } catch (error) {
+            AppLogService.instance.add('VIDEO', '群聊实况照片解析失败：$error');
+            liveParts.add({
+              'type': 'text',
+              'text': '实况照片 ${entry.key} 的视频片段解析失败，请勿声称已看过。',
+            });
+          } finally {
+            await prepared?.cleanup();
+          }
+        }
+        if (liveParts.isNotEmpty) {
+          messages.last['content'] = [
+            {'type': 'text', 'text': fitted},
+            ...liveParts,
+          ];
+        }
       }
       final publicToolReply =
           toolCallingEnabled &&
@@ -2055,6 +2198,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       void captureUsage(Map counts, String output) {
         replyUsage?.add(cachePolicy, counts, replyUsageInput(messages), output);
       }
+
       final responseMetadata = <String, dynamic>{};
       String errorBody = '';
       int statusCode;
@@ -2242,7 +2386,10 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
               responseMetadata: responseMetadata,
             );
           hadToolCalls = true;
-          captureUsage(usage, rawAssistantContent.toString() + jsonEncode(streamedToolCalls));
+          captureUsage(
+            usage,
+            rawAssistantContent.toString() + jsonEncode(streamedToolCalls),
+          );
           messages.add({
             'role': 'assistant',
             'content': rawAssistantContent.isEmpty
@@ -2402,7 +2549,10 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                 responseMetadata: responseMetadata,
               );
             hadToolCalls = true;
-            captureUsage(usage, diaryResponseContent(message) + jsonEncode(toolCalls));
+            captureUsage(
+              usage,
+              diaryResponseContent(message) + jsonEncode(toolCalls),
+            );
             messages.add(toolAssistantMessage(message));
             await token?.checkRequestAllowed();
             if (persistResponse &&
@@ -2451,7 +2601,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                 groupSilenced = group;
               },
               groupSilenceEnabled: task == AIRequestTask.groupChat,
-            groupId: task == AIRequestTask.groupChat ? groupId : null,
+              groupId: task == AIRequestTask.groupChat ? groupId : null,
               stickerSetter: (sticker) => toolSticker = sticker,
               moodSetter: (mood) => toolMood = mood,
               voiceSetter: (style) {
@@ -2492,7 +2642,8 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         '模型提供商响应（HTTP $statusCode）\n${errorBody.isEmpty ? replyText : errorBody}',
       );
       if (statusCode == 200) {
-        if (!hadToolCalls) captureUsage(usage, '${innerThought ?? ''}$replyText');
+        if (!hadToolCalls)
+          captureUsage(usage, '${innerThought ?? ''}$replyText');
         // 优先采用 API 返回的真实 usage；缺失时用标准化算法估算（不再用 字符数/3.2）。
         final promptText = messages.fold<String>(
           '',
@@ -2558,9 +2709,12 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         }
         if (task.internal) {
           try {
-            final mediaOnlyGroup = task == AIRequestTask.groupChat &&
+            final mediaOnlyGroup =
+                task == AIRequestTask.groupChat &&
                 replyText.trim().isEmpty &&
-                (generatedImagePath != null || toolSticker != null || searchSources.isNotEmpty);
+                (generatedImagePath != null ||
+                    toolSticker != null ||
+                    searchSources.isNotEmpty);
             final output = validateInternalTaskOutput(
               task,
               mediaOnlyGroup ? '{"message":"","next":null}' : replyText,
@@ -2572,13 +2726,13 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
               'success': true,
               'reply': output,
               'usage': usage,
-              if (task == AIRequestTask.groupChat)
-                ...{
-                  'group_total_tokens': totalTokens,
-                  'search_sources': searchSources,
-                  if (generatedImagePath != null) 'image_path': generatedImagePath,
-                  if (toolSticker != null) 'sticker': toolSticker,
-                },
+              if (task == AIRequestTask.groupChat) ...{
+                'group_total_tokens': totalTokens,
+                'search_sources': searchSources,
+                if (generatedImagePath != null)
+                  'image_path': generatedImagePath,
+                if (toolSticker != null) 'sticker': toolSticker,
+              },
             };
           } on FormatException catch (error) {
             return {
@@ -2669,7 +2823,12 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                 !beginResponseCommit()) {
               throw const AICancelledException();
             }
-            return {'success': true, 'silent': true, 'reply': '', 'usage': usage};
+            return {
+              'success': true,
+              'silent': true,
+              'reply': '',
+              'usage': usage,
+            };
           }
           explicitSegments = draft.rewritten;
           if (draft.rewritten) replyText = draft.messages.join('\n');
@@ -2705,7 +2864,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         }
         final hasInnerThought = innerThought?.isNotEmpty == true;
         if (audioPath != null && audioPath.isNotEmpty) segments = [replyText];
-        final replyGroupId = 'reply_$ts';
+        final replyGroupId = 'reply_$requestId';
         final persistedMessages = <Map<String, dynamic>>[];
         final hasThoughtRow = innerThoughtEnabled && hasInnerThought;
         final hasAudioRow = audioPath != null && audioPath.isNotEmpty;
@@ -2752,10 +2911,6 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                 ReplyDisplayMetadata.column: display,
               'timestamp': ts,
             };
-            await MessageDeliveryService.instance.insert(
-              thoughtRow,
-              notify: false, // 内心独白不发送通知
-            );
             persistedMessages.add(thoughtRow);
           }
 
@@ -2775,10 +2930,6 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                   : jsonEncode(searchSources),
               'timestamp': ts + 1,
             };
-            await MessageDeliveryService.instance.insert(
-              row,
-              notify: notifyResponse,
-            );
             persistedMessages.add(row);
           } else {
             for (var index = 0; index < segments.length; index++) {
@@ -2806,10 +2957,6 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                     ? innerThought
                     : null,
               };
-              await MessageDeliveryService.instance.insert(
-                row,
-                notify: notifyResponse,
-              );
               persistedMessages.add(row);
             }
             if (generatedImagePath != null) {
@@ -2826,10 +2973,6 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                   ReplyDisplayMetadata.column: display,
                 'timestamp': ts + 2 + segments.length,
               };
-              await MessageDeliveryService.instance.insert(
-                row,
-                notify: notifyResponse,
-              );
               persistedMessages.add(row);
               AppLogService.instance.add(
                 'TOOLS',
@@ -2849,27 +2992,42 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                 if (display != null) ReplyDisplayMetadata.column: display,
                 'timestamp': ts + 3 + segments.length,
               };
-              await MessageDeliveryService.instance.insert(
-                row,
-                notify: notifyResponse,
-              );
               persistedMessages.add(row);
             }
           }
         }
-        token?.throwIfCancelled();
-        if (persistResponse &&
-            searchSources.isNotEmpty &&
-            persistedMessages.isNotEmpty) {
-          final finalMessage = persistedMessages.last;
-          final encodedSources = jsonEncode(searchSources);
-          finalMessage['sources_json'] = encodedSources;
-          await db.updateMessageSources(
-            finalMessage['id']?.toString() ?? '',
-            searchSources,
+        var memoryTurnCommitted = false;
+        if (persistedMessages.isNotEmpty) {
+          // Metadata belongs to the visible tail (including a sticker/image).
+          if (searchSources.isNotEmpty) {
+            persistedMessages.last['sources_json'] = jsonEncode(searchSources);
+          }
+          final stored = await MessageDeliveryService.instance.insertReply(
+            persistedMessages,
+            notify: notifyResponse,
+            record: (txn, rows) async {
+              if (memoryEpoch == null) return;
+              if ((await ChatMemoryStore.state(txn, botId))?['epoch'] !=
+                  memoryEpoch) {
+                throw const AICancelledException();
+              }
+              await ChatMemoryStore.record(
+                txn,
+                botId: botId,
+                requestId: replyGroupId,
+                replies: rows,
+                inputIds: memoryInputs,
+                farewell: memoryFarewell,
+                requestStartedAt: requestStartedAt,
+                now: DateTime.now().millisecondsSinceEpoch,
+              );
+            },
           );
+          memoryTurnCommitted = memoryEpoch != null;
+          persistedMessages
+            ..clear()
+            ..addAll(stored);
         }
-        token?.throwIfCancelled();
         AppLogService.instance.add(
           'AI_TRACE',
           'AI 请求成功准备返回 messages=${persistedMessages.length}',
@@ -2886,6 +3044,9 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
           'message_id': msgId,
           'messages': persistedMessages,
           'reply_segments': segments,
+          if (memoryTurnCommitted) 'memory_turn_committed': true,
+          if (!persistResponse && memoryEpoch != null)
+            'memory_epoch': memoryEpoch,
           if (!persistResponse && display != null)
             ReplyDisplayMetadata.column: display,
           if (innerThought?.isNotEmpty == true) 'inner_thought': innerThought,
@@ -3282,11 +3443,6 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     });
   }
 
-  /// Transcribe with the STT provider selected for this bot.
-  ///
-  /// MiMo audio models use the OpenAI-compatible chat-completions endpoint.
-  /// The API requires exactly one `input_audio` content part; `audio_url` is an
-  /// image-style field and is rejected by MiMo ASR.
   Future<T> _withCancellableClient<T>(
     AICancellationToken? token,
     Future<T> Function(http.Client client) action,
@@ -3308,6 +3464,54 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     }
   }
 
+  /// Recognize user recordings, audio attachments and live call turns.
+  /// Switching modes never silently routes the recording to another provider.
+  Future<AudioRecognition?> recognizeAudio({
+    required String botId,
+    required String audioPath,
+    AICancellationToken? cancellationToken,
+  }) async {
+    final db = DBManager();
+    final hearing = await db.getKV(hearingEnabledKey) != 'false';
+    final bot = await db.getBotById(botId);
+    final id = audioRecognitionModelId(bot, hearing: hearing);
+    final provider = id.isEmpty
+        ? null
+        : hearing
+        ? await db.getChatProviderById(id)
+        : await db.getSttProviderById(id);
+    if (provider == null) {
+      AppLogService.instance.add(
+        'STT',
+        hearing ? '未配置可用的听觉模型' : '未配置可用的 STT 模型',
+      );
+      return null;
+    }
+    if (hearing) {
+      final output = await _requestAudioChatModel(
+        provider: provider,
+        audioPath: audioPath,
+        hearing: true,
+        cancellationToken: cancellationToken,
+      );
+      if (output == null) return null;
+      final result = AudioRecognition.parseHearingResponse(output);
+      if (result == null) {
+        AppLogService.instance.add('STT', '听觉模型未返回有效转写或声音描述，或 JSON 格式不符');
+      }
+      return result;
+    }
+    final transcript = await transcribeWithProvider(
+      provider,
+      audioPath,
+      cancellationToken: cancellationToken,
+    );
+    return transcript == null || transcript.trim().isEmpty
+        ? null
+        : AudioRecognition(transcript.trim());
+  }
+
+  /// Video audio tracks keep their existing text-only transcription policy.
   Future<String?> transcribeAudio({
     required String botId,
     required String audioPath,
@@ -3318,8 +3522,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     final bot = await db.getBotById(botId);
     final providerId = bot?['stt_model']?.toString().trim() ?? '';
 
-    // 普通聊天语音、通话及视频音轨均先独立转写，再由调用方保存或组装上下文。
-    if (providerId == '__use_primary_stt__') {
+    if (providerId == legacyPrimaryStt) {
       final chatProviderId = bot?['chat_model']?.toString().trim() ?? '';
       if (chatProviderId.isEmpty) {
         AppLogService.instance.add('STT', '主模型识别：未配置聊天模型');
@@ -3335,14 +3538,18 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
 
       // 直接调用主模型，让它返回转写文本
       // 不使用 sendMessage，避免触发工具调用、历史记忆等副作用
-      final transcriptResult = await _transcribeWithChatModel(
+      final transcriptResult = await _requestAudioChatModel(
         provider: chatProvider,
         audioPath: audioPath,
         sourceContext: sourceContext,
         cancellationToken: cancellationToken,
       );
 
-      return transcriptResult;
+      final text = transcriptResult
+          ?.trim()
+          .replaceAll(RegExp(r'^["“「]+|["”」]+$'), '')
+          .trim();
+      return text?.isEmpty == true ? null : text;
     }
 
     if (providerId.isEmpty) {
@@ -3361,15 +3568,15 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     );
   }
 
-  /// 聊天语音、通话及视频音轨的主模型识别：只要求返回逐字转写。
-  /// 不经过 sendMessage，避免工具调用、历史拼接、消息落库等副作用；
-  /// 调用方再把转写与对应的通话或视频上下文交给聊天模型回复。
-  Future<String?> _transcribeWithChatModel({
+  /// No conversation history, app tools, or previous audio are sent here.
+  Future<String?> _requestAudioChatModel({
     required Map<String, dynamic> provider,
     required String audioPath,
     String sourceContext = '',
+    bool hearing = false,
     AICancellationToken? cancellationToken,
   }) async {
+    final label = hearing ? '听觉模型' : '视频音轨转写';
     return await MediaStorageService.instance.withMediaUse(() async {
       audioPath = await MediaStorageService.instance.resolve(audioPath);
 
@@ -3377,7 +3584,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         cancellationToken?.throwIfCancelled();
         final audio = File(audioPath);
         if (!await audio.exists()) {
-          AppLogService.instance.add('STT', '主模型转写：语音文件不存在');
+          AppLogService.instance.add('STT', '$label：语音文件不存在');
           return null;
         }
         final baseUrl = (provider['base_url'] ?? provider['url'] ?? '')
@@ -3390,7 +3597,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
             .toString()
             .trim();
         if (baseUrl.isEmpty || model.isEmpty || apiKey.isEmpty) {
-          AppLogService.instance.add('STT', '主模型转写失败：缺少地址、Key 或模型');
+          AppLogService.instance.add('STT', '$label 缺少地址、Key 或模型');
           return null;
         }
         final bytes = await MediaStorageService.instance.chatAudioBytes(
@@ -3398,7 +3605,10 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         );
         const format = 'wav';
         final native = NativeChatApi.resolve(provider, baseUrl);
-        if (native == NativeChatApi.claude) return null;
+        if (native == NativeChatApi.claude) {
+          AppLogService.instance.add('STT', '$label 所选的 Claude 接口不支持音频输入');
+          return null;
+        }
         final endpoint = _chatCompletionsEndpoint(baseUrl);
         final payload = {
           'model': model,
@@ -3407,8 +3617,9 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
           'messages': [
             {
               'role': 'system',
-              'content':
-                  '你是语音转写器。只输出音频中说话人的原话（逐字转写），不要回答、不要解释、不要加引号或任何前缀。听不清或没有人声时只输出空字符串。',
+              'content': hearing
+                  ? hearingSystemPrompt
+                  : '你是语音转写器。只输出音频中说话人的原话（逐字转写），不要回答、不要解释、不要加引号或任何前缀。听不清或没有人声时只输出空字符串。',
             },
             {
               'role': 'user',
@@ -3417,7 +3628,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                   'type': 'text',
                   'text': [
                     if (sourceContext.trim().isNotEmpty) sourceContext.trim(),
-                    '请逐字转写这段语音。',
+                    hearing ? '请识别这段音频并返回指定的 JSON。' : '请逐字转写这段语音。',
                   ].join('\n'),
                 },
                 {
@@ -3433,7 +3644,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         };
         AppLogService.instance.add(
           'STT',
-          '请求主模型转写：model=$model，endpoint=$endpoint，${bytes.length} bytes，format=$format',
+          '请求$label：model=$model，${bytes.length} bytes，format=$format',
         );
         final response = await _withCancellableClient(cancellationToken, (
           client,
@@ -3453,15 +3664,13 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         if (response.statusCode < 200 || response.statusCode >= 300) {
           AppLogService.instance.add(
             'STT',
-            '主模型转写失败：HTTP ${response.statusCode} ${body.substring(0, body.length.clamp(0, 500))}',
+            '$label 请求失败：HTTP ${response.statusCode}',
           );
           return null;
         }
-        final transcript = _extractChatContent(
-          jsonDecode(body),
-        ).trim().replaceAll(RegExp(r'^["“「]+|["”」]+$'), '').trim();
+        final transcript = _extractChatContent(jsonDecode(body)).trim();
         if (transcript.isEmpty) {
-          AppLogService.instance.add('STT', '主模型转写返回为空');
+          AppLogService.instance.add('STT', '$label 返回为空');
           return null;
         }
         return transcript;
@@ -3469,7 +3678,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         rethrow;
       } catch (e) {
         cancellationToken?.throwIfCancelled();
-        AppLogService.instance.add('STT', '主模型转写异常：$e');
+        AppLogService.instance.add('STT', '$label 请求异常：${e.runtimeType}');
         return null;
       }
     });
@@ -3542,10 +3751,11 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
             ..files.add(await http.MultipartFile.fromPath('file', audioPath));
           final response = await _withCancellableClient(cancellationToken, (
             client,
-          ) async {
-            return http.Response.fromStream(
-              await client.send(request).timeout(const Duration(seconds: 45)),
-            );
+          ) {
+            return client
+                .send(request)
+                .then(http.Response.fromStream)
+                .timeout(const Duration(seconds: 45));
           });
           final body = utf8.decode(response.bodyBytes, allowMalformed: true);
           if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -4104,8 +4314,7 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       return lastQuote == null ? '今天也要开心度过哦。' : singleDailyQuote(lastQuote);
     }
 
-    if ((lastDate == todayStr ||
-            lastDate == date) &&
+    if ((lastDate == todayStr || lastDate == date) &&
         lastQuote?.trim().isNotEmpty == true)
       return singleDailyQuote(lastQuote!);
 
@@ -4113,11 +4322,15 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       final latest = await db.getKV('quote_text_$botId');
       return singleDailyQuote(latest ?? lastQuote ?? '');
     }
+
     final job = 'quote_$botId:$date';
     final lease = await db.claimBackgroundJob(job);
     if (lease == null) return currentQuote();
     try {
-      final refreshed = await db.readPlainSettings(['quote_date_$botId', 'quote_text_$botId']);
+      final refreshed = await db.readPlainSettings([
+        'quote_date_$botId',
+        'quote_text_$botId',
+      ]);
       final refreshedDate = refreshed['quote_date_$botId'];
       final refreshedQuote = refreshed['quote_text_$botId'];
       if ((refreshedDate == date || refreshedDate == todayStr) &&
@@ -4130,21 +4343,20 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       }
 
       final recentQuotes = (await Future.wait(
-        List.generate(
-          3,
-          (i) async {
-            final previous = DateTime(day.year, day.month, day.day - i - 1);
-            final legacy = '${previous.year}-${previous.month}-${previous.day}';
-            final date = previous.toIso8601String().split('T').first;
-            final keys = {
-              'quote_text_${botId}_$date',
-              'quote_text_${botId}_$legacy',
-            };
-            final quotes = await db.readPlainSettings(keys.toList());
-            return keys.map((key) => quotes[key]).whereType<String>()
-                .firstWhere((quote) => quote.trim().isNotEmpty, orElse: () => '');
-          },
-        ),
+        List.generate(3, (i) async {
+          final previous = DateTime(day.year, day.month, day.day - i - 1);
+          final legacy = '${previous.year}-${previous.month}-${previous.day}';
+          final date = previous.toIso8601String().split('T').first;
+          final keys = {
+            'quote_text_${botId}_$date',
+            'quote_text_${botId}_$legacy',
+          };
+          final quotes = await db.readPlainSettings(keys.toList());
+          return keys
+              .map((key) => quotes[key])
+              .whereType<String>()
+              .firstWhere((quote) => quote.trim().isNotEmpty, orElse: () => '');
+        }),
       )).where((e) => e.isNotEmpty).join('｜');
       final res = await sendMessage(
         botId: botId,
@@ -4165,7 +4377,12 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       }
       final normalized = parseDailyQuote(res['reply']?.toString() ?? '');
       if (res['success'] == true && normalized != null) {
-        final saved = await db.saveDailyQuote(botId, date, normalized, lease: lease);
+        final saved = await db.saveDailyQuote(
+          botId,
+          date,
+          normalized,
+          lease: lease,
+        );
         if (saved) return normalized;
       }
       return currentQuote();
@@ -4859,13 +5076,17 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
             result = await readFile(call);
           } else if (groupId != null && name.startsWith('tp_')) {
             result = await PluginService.instance.execute(
-              name, _decodeToolArguments((call['function'] as Map)['arguments']),
-              botId: botId, groupId: groupId,
+              name,
+              _decodeToolArguments((call['function'] as Map)['arguments']),
+              botId: botId,
+              groupId: groupId,
               groupCheck: cancellationToken?.checkRequestAllowed,
             );
           } else {
             result = await _executeNativeToolCallCore(
-              db: db, botId: botId, call: call,
+              db: db,
+              botId: botId,
+              call: call,
               allowedStickerTypes: allowedStickerTypes,
               inspectableImages: inspectableImages,
               editableHistoryImages: editableHistoryImages,
@@ -4883,26 +5104,28 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
             throw const FormatException('无效编辑器参数');
           }
           final actor = await db.getBotById(botId);
-          result = {'result': await PlatformEditor.instance.call(
-            editing ? args['operation']?.toString() ?? '' : 'user.request',
-            Map<String, dynamic>.from(raw as Map? ?? const {}),
-            source: '机器人 · ${actor?['name'] ?? ''}',
-            robotId: botId,
-            check: cancellationToken?.checkRequestAllowed,
-          )};
+          result = {
+            'result': await PlatformEditor.instance.call(
+              editing ? args['operation']?.toString() ?? '' : 'user.request',
+              Map<String, dynamic>.from(raw as Map? ?? const {}),
+              source: '机器人 · ${actor?['name'] ?? ''}',
+              robotId: botId,
+              check: cancellationToken?.checkRequestAllowed,
+            ),
+          };
         } else {
           result = name == 'read_chat_file'
-            ? await readFile(call)
-            : await _executeNativeToolCall(
-                db: db,
-                botId: botId,
-                call: call,
-                allowedStickerTypes: allowedStickerTypes,
-                inspectableImages: inspectableImages,
-                editableHistoryImages: editableHistoryImages,
-                inspectableVideos: inspectableVideos,
-                currentImages: currentImages,
-              );
+              ? await readFile(call)
+              : await _executeNativeToolCall(
+                  db: db,
+                  botId: botId,
+                  call: call,
+                  allowedStickerTypes: allowedStickerTypes,
+                  inspectableImages: inspectableImages,
+                  editableHistoryImages: editableHistoryImages,
+                  inspectableVideos: inspectableVideos,
+                  currentImages: currentImages,
+                );
         }
       } on AICancelledException {
         rethrow;
@@ -5062,7 +5285,8 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       final fu = decoded['usage'];
       if (captureUsage != null) {
         final output = message is Map
-            ? diaryResponseContent(message) + jsonEncode(message['tool_calls'] ?? [])
+            ? diaryResponseContent(message) +
+                  jsonEncode(message['tool_calls'] ?? [])
             : '';
         captureUsage(fu is Map ? fu : const {}, output);
       }
@@ -5181,7 +5405,8 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     tools.add(viewVideoToolSchema());
     tools.add(readChatFileToolSchema(groupScoped: groupId != null));
     tools.add(inspectImageToolSchema(groupScoped: groupId != null));
-    if (groupId == null) tools.add(inspectImageToolSchema(name: 'look_at_image'));
+    if (groupId == null)
+      tools.add(inspectImageToolSchema(name: 'look_at_image'));
     if (await db.getKV('web_search_enabled') == 'true' &&
         (await db.getKV('web_search_api_key') ?? '').trim().isNotEmpty) {
       tools.add({
@@ -5213,7 +5438,9 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     }
     if (groupId != null) {
       tools.addAll((await _toolPackages(db, botId)).schemas());
-      tools.addAll(await PluginService.instance.schemas(botId: botId, groupId: groupId));
+      tools.addAll(
+        await PluginService.instance.schemas(botId: botId, groupId: groupId),
+      );
       return tools;
     }
     if (await LifeScheduleService.instance.enabled()) {
@@ -5266,11 +5493,13 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
         tools.add(_requestVoiceReplyToolSchema());
       }
     }
-    tools.addAll((await _buildExternalTools(db, botId)).where(
-      (tool) => !PlatformEditor.isRobotTool(
-        (tool['function'] as Map?)?['name']?.toString() ?? '',
+    tools.addAll(
+      (await _buildExternalTools(db, botId)).where(
+        (tool) => !PlatformEditor.isRobotTool(
+          (tool['function'] as Map?)?['name']?.toString() ?? '',
+        ),
       ),
-    ));
+    );
 
     // 发起语音通话工具
     tools.add({
@@ -5328,8 +5557,13 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
                 },
               };
               return groupScoped
-                ? _executeNativeToolCallCore(db: db, botId: botId, call: call, groupScoped: true)
-                : _executeNativeToolCall(db: db, botId: botId, call: call);
+                  ? _executeNativeToolCallCore(
+                      db: db,
+                      botId: botId,
+                      call: call,
+                      groupScoped: true,
+                    )
+                  : _executeNativeToolCall(db: db, botId: botId, call: call);
             }
             return _executeSkillToolCall(
               db: db,
@@ -5395,7 +5629,10 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       'parameters': {
         'type': 'object',
         'properties': {
-          'scope': {'type': 'string', 'enum': ['self', 'group']},
+          'scope': {
+            'type': 'string',
+            'enum': ['self', 'group'],
+          },
         },
         'required': ['scope'],
         'additionalProperties': false,
@@ -5887,7 +6124,13 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
       return PluginService.instance.execute(name, args, botId: botId);
     }
     if (name == 'get_tool_package' || name == 'call_package_tool') {
-      return _executePackageTool(db: db, botId: botId, name: name, args: args, groupScoped: groupScoped);
+      return _executePackageTool(
+        db: db,
+        botId: botId,
+        name: name,
+        args: args,
+        groupScoped: groupScoped,
+      );
     }
     // Keep old in-flight calls compatible without disclosing raw executors.
     if (name == 'read_skill') {
@@ -6061,7 +6304,12 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
 
       try {
         final pluginPath = inspectableVideos[videoId];
-        if ((groupScoped || videoId.startsWith('VID-plugin_')) && pluginPath == null) {
+        final privateLive =
+            !groupScoped && videoId.startsWith(livePhotoReferencePrefix);
+        final groupLive =
+            groupScoped && videoId.startsWith(groupLivePhotoReferencePrefix);
+        if ((groupScoped || videoId.startsWith('VID-plugin_')) &&
+            pluginPath == null) {
           return {
             'result': {'ok': false, 'error': '视频编号不在当前上下文中'},
           };
@@ -6070,7 +6318,10 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
             ? null
             : {'id': videoId, 'original_video_path': pluginPath};
         final videoHistory = pluginPath == null && !groupScoped
-            ? (await SharedPreferences.getInstance()).getStringList('video_history_$botId') ?? <String>[]
+            ? (await SharedPreferences.getInstance()).getStringList(
+                    'video_history_$botId',
+                  ) ??
+                  <String>[]
             : <String>[];
         for (final videoJson in videoHistory.reversed) {
           try {
@@ -6082,6 +6333,24 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
           } catch (_) {}
         }
 
+        if (privateLive) {
+          final row = await db.getMessageById(
+            videoId.substring(livePhotoReferencePrefix.length),
+          );
+          if (row == null ||
+              row['bot_id'] != botId ||
+              row['type'] != chatLivePhotoType ||
+              !isReadableChatHistoryRow(row)) {
+            return {
+              'result': {'ok': false, 'error': '实况照片不在当前对话中或不可用'},
+            };
+          }
+          videoInfo = {
+            ...?videoInfo,
+            'id': videoId,
+            'original_video_path': row['file_path'],
+          };
+        }
         if (videoInfo == null) {
           return {
             'result': {'ok': false, 'error': '视频编号 $videoId 不在当前对话历史中'},
@@ -6099,209 +6368,228 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
             'message': savedAnalysis,
           };
         }
-        if (args['full_video'] == true || pluginPath != null) {
-          final path = videoInfo['original_video_path']?.toString() ?? '';
-          if (path.isEmpty || !await File(path).exists()) {
-            throw StateError('完整视频文件不可用，请重新发送视频');
+        final video = videoInfo;
+        Future<Map<String, dynamic>> readVideo(String? extractedPath) async {
+          if (args['full_video'] == true || pluginPath != null) {
+            final path =
+                extractedPath ?? video['original_video_path']?.toString() ?? '';
+            if (path.isEmpty || !await File(path).exists()) {
+              throw StateError('完整视频文件不可用，请重新发送视频');
+            }
+            final bot = await db.getBotById(botId);
+            final modelId = bot?['video_model']?.toString().trim() ?? '';
+            if (modelId.isNotEmpty) {
+              final analysis = await describeVideoForBot(
+                videoPath: path,
+                botId: botId,
+                providerId: modelId,
+                userText: pluginPath == null
+                    ? '请分析整个视频，补充预览未覆盖的内容。'
+                    : (groupScoped ? '请分析当前群聊中的这段视频。' : '请分析这段插件发送的视频。'),
+              );
+              return {
+                'result': {'ok': true, 'video_id': videoId, 'full_video': true},
+                'message': analysis,
+              };
+            }
+            if (args['full_video'] == true) {
+              final service = VideoProcessingService.instance;
+              final fullDuration = await service.getVideoDuration(path);
+              if (fullDuration <= 0) throw StateError('无法读取完整视频时长');
+              final frames = await service.extractFrames(
+                videoPath: path,
+                frameCount: (fullDuration / 8).ceil().clamp(
+                  privateLive || groupLive ? 4 : 1,
+                  120,
+                ),
+                duration: fullDuration,
+                previewLongVideo: false,
+              );
+              if (frames.isEmpty) throw StateError('完整视频抽帧失败');
+              return {
+                'result': {
+                  'ok': true,
+                  'video_id': videoId,
+                  'full_video': true,
+                  'duration': fullDuration,
+                },
+                'message': '未选择视频解析模型，以下为覆盖全片的采样画面，音频请结合先前转写；采样不能保证覆盖每个细节。',
+                'images': frames,
+              };
+            }
           }
-          final bot = await db.getBotById(botId);
-          final modelId = bot?['video_model']?.toString().trim() ?? '';
-          if (modelId.isNotEmpty) {
-            final analysis = await describeVideoForBot(
-              videoPath: path,
-              botId: botId,
-              providerId: modelId,
-              userText: pluginPath == null
-                  ? '请分析整个视频，补充预览未覆盖的内容。'
-                  : (groupScoped ? '请分析当前群聊中的这段视频。' : '请分析这段插件发送的视频。'),
-            );
-            return {
-              'result': {'ok': true, 'video_id': videoId, 'full_video': true},
-              'message': analysis,
-            };
-          }
-          if (args['full_video'] == true) {
-            final service = VideoProcessingService.instance;
-            final fullDuration = await service.getVideoDuration(path);
-            if (fullDuration <= 0) throw StateError('无法读取完整视频时长');
-            final frames = await service.extractFrames(
-              videoPath: path,
-              frameCount: (fullDuration / 8).ceil().clamp(1, 120),
-              duration: fullDuration,
-              previewLongVideo: false,
-            );
-            if (frames.isEmpty) throw StateError('完整视频抽帧失败');
-            return {
-              'result': {
-                'ok': true,
-                'video_id': videoId,
-                'full_video': true,
-                'duration': fullDuration,
-              },
-              'message': '未选择视频解析模型，以下为覆盖全片的采样画面，音频请结合先前转写；采样不能保证覆盖每个细节。',
-              'images': frames,
-            };
-          }
-        }
-        // 构建视频信息响应
+          // 构建视频信息响应
 
-        var duration = (videoInfo['duration'] as num?)?.toDouble() ?? 0.0;
-        var framePaths =
-            (videoInfo['frame_paths'] as List?)?.cast<String>() ?? [];
-        final platformLink = videoInfo['platform_link'] as String?;
-        final platform = videoInfo['platform'] as String?;
-        final title = videoInfo['title'] as String?;
-        final originalVideoPath = videoInfo['original_video_path'] as String?;
+          var duration = (video['duration'] as num?)?.toDouble() ?? 0.0;
+          var framePaths =
+              (video['frame_paths'] as List?)?.cast<String>() ?? [];
+          final platformLink = video['platform_link'] as String?;
+          final platform = video['platform'] as String?;
+          final title = video['title'] as String?;
+          final originalVideoPath =
+              extractedPath ?? video['original_video_path'] as String?;
 
-        final existingFrames = <String>[];
-        for (final path in framePaths) {
-          if (await File(path).exists()) {
-            existingFrames.add(path);
+          final existingFrames = <String>[];
+          for (final path in framePaths) {
+            if (await File(path).exists()) {
+              existingFrames.add(path);
+            }
           }
-        }
 
-        if (existingFrames.isEmpty) {
-          if (originalVideoPath != null &&
-              originalVideoPath.isNotEmpty &&
-              await File(originalVideoPath).exists()) {
-            // 重新从保存的视频文件中抽帧
-            try {
+          if (existingFrames.isEmpty) {
+            if (originalVideoPath != null &&
+                originalVideoPath.isNotEmpty &&
+                await File(originalVideoPath).exists()) {
+              // 重新从保存的视频文件中抽帧
+              try {
+                await db.insertToolAudit(
+                  source: 'native',
+                  toolName: name,
+                  inputSummary: _redactToolInput({'video_id': videoId}),
+                  status: 'info',
+                  durationMs: 0,
+                  error: '视频帧已失效，正在从保存的视频文件重新抽帧...',
+                );
+
+                final videoService = VideoProcessingService.instance; // 需要导入该类
+                if (duration <= 0) {
+                  duration = await videoService.getVideoDuration(
+                    originalVideoPath,
+                  );
+                  if (duration <= 0) throw StateError('无法读取历史视频时长');
+                  video['duration'] = duration;
+                }
+                final config = videoService.calculateFrameConfig(duration);
+                final newFramePaths = await videoService.extractFrames(
+                  videoPath: originalVideoPath,
+                  frameCount:
+                      (privateLive || groupLive) && config.frameCount < 4
+                      ? 4
+                      : config.frameCount,
+                  duration: duration,
+                );
+
+                if (newFramePaths.isNotEmpty) {
+                  existingFrames.addAll(newFramePaths);
+
+                  video['frame_paths'] = newFramePaths;
+                  if (!groupScoped) {
+                    final prefs = await SharedPreferences.getInstance();
+                    final historyKey = 'video_history_$botId';
+                    final videoHistory = prefs.getStringList(historyKey) ?? [];
+                    for (var i = 0; i < videoHistory.length; i++) {
+                      try {
+                        final cached = json.decode(videoHistory[i]) as Map;
+                        if (cached['id'] == videoId) {
+                          videoHistory[i] = json.encode(video);
+                          await prefs.setStringList(historyKey, videoHistory);
+                          break;
+                        }
+                      } catch (_) {}
+                    }
+                  }
+                } else {
+                  return {
+                    'result': {'ok': false, 'error': '重新抽帧失败，无法获取视频内容。'},
+                  };
+                }
+              } catch (e) {
+                return {
+                  'result': {'ok': false, 'error': '重新抽帧时出错：$e'},
+                };
+              }
+            } else if (platformLink != null && platformLink.isNotEmpty) {
+              // 平台视频：无法恢复
               await db.insertToolAudit(
                 source: 'native',
                 toolName: name,
                 inputSummary: _redactToolInput({'video_id': videoId}),
-                status: 'info',
+                status: 'error',
                 durationMs: 0,
-                error: '视频帧已失效，正在从保存的视频文件重新抽帧...',
+                error: '视频帧文件已失效，平台视频需要重新分享链接',
               );
-
-              final videoService = VideoProcessingService.instance; // 需要导入该类
-              if (duration <= 0) {
-                duration = await videoService.getVideoDuration(
-                  originalVideoPath,
-                );
-                if (duration <= 0) throw StateError('无法读取历史视频时长');
-                videoInfo['duration'] = duration;
-              }
-              final config = videoService.calculateFrameConfig(duration);
-              final newFramePaths = await videoService.extractFrames(
-                videoPath: originalVideoPath,
-                frameCount: config.frameCount,
-                duration: duration,
-              );
-
-              if (newFramePaths.isNotEmpty) {
-                existingFrames.addAll(newFramePaths);
-
-                videoInfo['frame_paths'] = newFramePaths;
-                final prefs = await SharedPreferences.getInstance();
-                final videoHistory =
-                    prefs.getStringList('video_history_$botId') ?? [];
-                for (int i = 0; i < videoHistory.length; i++) {
-                  try {
-                    final video =
-                        json.decode(videoHistory[i]) as Map<String, dynamic>;
-                    if (video['id'] == videoId) {
-                      videoHistory[i] = json.encode(videoInfo);
-                      break;
-                    }
-                  } catch (_) {}
-                }
-                await prefs.setStringList('video_history_$botId', videoHistory);
-              } else {
-                return {
-                  'result': {'ok': false, 'error': '重新抽帧失败，无法获取视频内容。'},
-                };
-              }
-            } catch (e) {
               return {
-                'result': {'ok': false, 'error': '重新抽帧时出错：$e'},
+                'result': {
+                  'ok': false,
+                  'error': '视频帧文件已失效。平台视频文件不会长期保存，请重新分享该视频链接。',
+                  'platform_link': platformLink,
+                },
+              };
+            } else {
+              // 既没有原始视频也没有平台链接
+              await db.insertToolAudit(
+                source: 'native',
+                toolName: name,
+                inputSummary: _redactToolInput({'video_id': videoId}),
+                status: 'error',
+                durationMs: 0,
+                error: '视频文件不存在或已被清理',
+              );
+              return {
+                'result': {'ok': false, 'error': '视频文件不存在或已被清理，无法获取视频内容。'},
               };
             }
-          } else if (platformLink != null && platformLink.isNotEmpty) {
-            // 平台视频：无法恢复
-            await db.insertToolAudit(
-              source: 'native',
-              toolName: name,
-              inputSummary: _redactToolInput({'video_id': videoId}),
-              status: 'error',
-              durationMs: 0,
-              error: '视频帧文件已失效，平台视频需要重新分享链接',
-            );
-            return {
-              'result': {
-                'ok': false,
-                'error': '视频帧文件已失效。平台视频文件不会长期保存，请重新分享该视频链接。',
-                'platform_link': platformLink,
-              },
-            };
-          } else {
-            // 既没有原始视频也没有平台链接
-            await db.insertToolAudit(
-              source: 'native',
-              toolName: name,
-              inputSummary: _redactToolInput({'video_id': videoId}),
-              status: 'error',
-              durationMs: 0,
-              error: '视频文件不存在或已被清理',
-            );
-            return {
-              'result': {'ok': false, 'error': '视频文件不存在或已被清理，无法获取视频内容。'},
-            };
           }
-        }
 
-        framePaths = existingFrames;
+          framePaths = existingFrames;
 
-        final durationText = _formatVideoDuration(duration.toInt());
-        final parts = <String>[];
+          final durationText = _formatVideoDuration(duration.toInt());
+          final parts = <String>[];
 
-        parts.add('[视频详情]');
-        parts.add('编号：$videoId');
-        parts.add('时长：$durationText');
-        parts.add('实际可用帧数：${framePaths.length} 帧');
-        if (duration > 300) {
-          parts.add('当前画面是开头预览，不代表完整视频。需要查看全片时，将 full_video 设为 true。');
-        }
-
-        if (platformLink != null && platform != null) {
-          final platformName = platform == 'douyin'
-              ? '抖音'
-              : platform == 'xiaohongshu'
-              ? '小红书'
-              : platform == 'bilibili'
-              ? 'B站'
-              : platform;
-          parts.add('来源：$platformName');
-          if (title != null && title.isNotEmpty) {
-            parts.add('标题：$title');
+          parts.add('[视频详情]');
+          parts.add('编号：$videoId');
+          parts.add('时长：$durationText');
+          parts.add('实际可用帧数：${framePaths.length} 帧');
+          if (duration > 300) {
+            parts.add('当前画面是开头预览，不代表完整视频。需要查看全片时，将 full_video 设为 true。');
           }
-          parts.add('链接：$platformLink');
+
+          if (platformLink != null && platform != null) {
+            final platformName = platform == 'douyin'
+                ? '抖音'
+                : platform == 'xiaohongshu'
+                ? '小红书'
+                : platform == 'bilibili'
+                ? 'B站'
+                : platform;
+            parts.add('来源：$platformName');
+            if (title != null && title.isNotEmpty) {
+              parts.add('标题：$title');
+            }
+            parts.add('链接：$platformLink');
+          }
+
+          final message = parts.join('\n');
+
+          await db.insertToolAudit(
+            source: 'native',
+            toolName: name,
+            inputSummary: _redactToolInput({'video_id': videoId}),
+            status: 'success',
+            durationMs: 0,
+          );
+
+          return {
+            'result': {
+              'ok': true,
+              'video_id': videoId,
+              'duration': duration,
+              'frame_count': framePaths.length,
+              'platform': platform,
+              'platform_link': platformLink,
+              'title': title,
+            },
+            'message': message,
+            'images': framePaths,
+          };
         }
 
-        final message = parts.join('\n');
-
-        await db.insertToolAudit(
-          source: 'native',
-          toolName: name,
-          inputSummary: _redactToolInput({'video_id': videoId}),
-          status: 'success',
-          durationMs: 0,
+        if (!privateLive && !groupLive) return await readVideo(null);
+        final original = video['original_video_path']?.toString() ?? '';
+        return await withChatMotionVideo(
+          await MediaStorageService.instance.resolve(original),
+          readVideo,
         );
-
-        return {
-          'result': {
-            'ok': true,
-            'video_id': videoId,
-            'duration': duration,
-            'frame_count': framePaths.length,
-            'platform': platform,
-            'platform_link': platformLink,
-            'title': title,
-          },
-          'message': message,
-          'images': framePaths,
-        };
       } catch (error) {
         return {
           'result': {'ok': false, 'error': '查看视频失败：$error'},
@@ -6750,12 +7038,23 @@ intent说明：confirm_care试探是否记得/在意；vent需倾听接住情绪
     required Map<String, int> imageNumberByPath,
     required ChatAttachmentCatalog attachments,
     required Map<String, String> sharedPostContexts,
+    required bool includeAudioCues,
   }) {
     final type = msg['type']?.toString() ?? 'text';
     final content = msg['content']?.toString() ?? '';
     final role = msg['role']?.toString() ?? 'user';
     if (type == 'call_summary') return null;
+    if (type == 'audio' && role == 'user' && includeAudioCues) {
+      final cues = AudioCues.fromStorage(msg[audioCuesColumn]);
+      if (cues != null) return AudioRecognition(content, cues: cues).modelText;
+    }
     final id = msg['id']?.toString() ?? '';
+    if (type == chatLivePhotoType) {
+      return [
+        '[实况照片视频编号：${livePhotoReference(id)}]',
+        if (content.trim().isNotEmpty) content,
+      ].join('\n');
+    }
     final file = attachments.filesByMessageId[id];
     final videoId = attachments.pluginVideosByMessageId[id];
     if (file != null || videoId != null) {

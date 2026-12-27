@@ -10,6 +10,8 @@ import 'tide_appearance_surface.dart';
 import 'package:ffmpeg_kit_flutter_new/ffprobe_kit.dart';
 import 'messaging_voice_message.dart';
 import 'chat_media_groups.dart';
+import 'chat_motion_photo.dart';
+import 'chat_motion_photo_view.dart';
 import 'chat_media_stack.dart';
 import 'telegram_message_metadata.dart';
 import 'reply_display_metadata.dart';
@@ -61,6 +63,7 @@ import 'package:path_provider/path_provider.dart';
 import 'chat_event_bus.dart';
 import 'db.dart';
 import 'ai.dart';
+import 'audio_recognition.dart';
 import 'message_delivery_service.dart';
 import 'app_state.dart';
 import 'ui_components.dart';
@@ -76,7 +79,6 @@ import 'emotion_state_service.dart';
 import 'chat_protocol.dart';
 import 'ui_call.dart';
 import 'ui_space_square.dart';
-import 'world_book_service.dart';
 import 'platform_video_resolver.dart';
 
 part 'ui_chat_room_telegram.dart';
@@ -1038,6 +1040,13 @@ class _ChatRoomPageState extends State<ChatRoomPage>
       }
       final botId = _bot['id']?.toString() ?? '';
       final now = DateTime.now().millisecondsSinceEpoch;
+      final liveImages = <String>{};
+      if (batchedMessages == null) {
+        for (final path in images) {
+          if (await ChatMotionPhoto.inspect(path) != null) liveImages.add(path);
+        }
+      }
+      if (!mounted) return;
       final userMessages =
           batchedMessages ??
           _buildAttachmentMessages(
@@ -1046,7 +1055,12 @@ class _ChatRoomPageState extends State<ChatRoomPage>
             text: text,
             images: images,
             documents: documents,
+            liveImages: liveImages,
           );
+      // Only the motion clip takes the video pipeline. Never attach the
+      // cover to the robot as a separate still or count it as a second item.
+      images.removeWhere(liveImages.contains);
+      documents.addAll(liveImages);
       if (expression != null) {
         userMessages.add(
           expression.toMessage(botId: botId, timestamp: now + 1),
@@ -1058,11 +1072,6 @@ class _ChatRoomPageState extends State<ChatRoomPage>
       }
 
       unawaited(EmotionStateService.instance.observeUserMessage(botId, text));
-
-      // 检测告别词，立即触发世界书判断；否则重置5分钟计时器
-      final farewellWords = ['再见', '拜拜', '晚安', '早点休息', 'bye', 'goodbye', '886'];
-      // Keep the idle fallback; farewell review runs after this reply is persisted.
-      WorldBookService.instance.resetConversationTimer(botId);
 
       // Save each bubble immediately; collect the turn before requesting.
       if (batchedMessages == null || !_messageDebounce.hasMessages) {
@@ -1287,8 +1296,14 @@ class _ChatRoomPageState extends State<ChatRoomPage>
           }
         }
         if (myGen != _requestGen) return;
+        final liveMessages = {
+          for (final message in userMessages)
+            if (message['type'] == chatLivePhotoType)
+              message['file_path']?.toString(): message['id'].toString(),
+        };
         for (final path in documents) {
-          if (isVideoAttachment(path)) {
+          final liveId = liveMessages[path];
+          if (liveId != null || isVideoAttachment(path)) {
             final bot = await DBManager().getBotById(botId);
             final modelId = bot?['video_model']?.toString().trim() ?? '';
             try {
@@ -1296,14 +1311,21 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                 'VIDEO',
                 '开始处理视频 mode=${modelId.isEmpty ? 'frames_audio' : 'original'}',
               );
-              final videoId = 'VID${DateTime.now().microsecondsSinceEpoch}';
-              final prepared = await prepareVideoInput(
-                path: path,
-                botId: botId,
-                modelId: modelId,
-                userText: text,
-                videoId: videoId,
-              );
+              final videoId = liveId == null
+                  ? 'VID${DateTime.now().microsecondsSinceEpoch}'
+                  : livePhotoReference(liveId);
+              Future<PreparedVideoInput> prepare(String videoPath) =>
+                  prepareVideoInput(
+                    path: videoPath,
+                    botId: botId,
+                    modelId: modelId,
+                    userText: text,
+                    videoId: videoId,
+                    motionPhoto: liveId != null,
+                  );
+              final prepared = liveId == null
+                  ? await prepare(path)
+                  : await withChatMotionVideo(path, prepare);
               preparedVideos.add(prepared);
               final prefs = await SharedPreferences.getInstance();
               final history = prefs.getStringList('video_history_$botId') ?? [];
@@ -1491,11 +1513,6 @@ class _ChatRoomPageState extends State<ChatRoomPage>
 
         if (myGen != _requestGen && !turn.isCommitted) return;
         if (result['success'] == true) {
-          if (farewellWords.any((word) => text.toLowerCase().contains(word)) &&
-              myGen == _requestGen &&
-              turn.isCommitted) {
-            unawaited(WorldBookService.instance.triggerMemoryJudgment(botId));
-          }
           for (final item in userMessages) {
             item['send_status'] = 'sent';
           }
@@ -1690,35 +1707,39 @@ class _ChatRoomPageState extends State<ChatRoomPage>
           _queuedForceSingleReply |= forceSingleReply;
         }
         if (_queued) {
-          _loading = true;
-          while (_pendingQueueWrites > 0) {
-            await Future<void>.delayed(const Duration(milliseconds: 50));
-          }
-          final mergedText = _queuedText;
-          final mergedImages = [..._queuedImages];
-          final mergedDocuments = [..._queuedDocuments];
-          final mergedContext = _queuedMediaContext;
-          final mergedMessages = [..._queuedMessages];
-          final mergedAudio = _queuedAudioPath;
-          final singleReply = _queuedForceSingleReply;
-          _clearMessageQueue();
-          _loading = false;
-          await _send(
-            noUserBubble: true,
-            queuedText: mergedText,
-            images: mergedImages,
-            documents: mergedDocuments,
-            mediaContext: mergedContext,
-            audioPath: mergedAudio,
-            forceSingleReply: singleReply,
-            batchedMessages: mergedMessages,
-          );
+          await _sendQueuedMessages();
         } else {
           await _syncLatestMessages();
           if (mounted) _scrollDown();
         }
       }
     });
+  }
+
+  Future<void> _sendQueuedMessages() async {
+    _loading = true;
+    while (_pendingQueueWrites > 0) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    final mergedText = _queuedText;
+    final mergedImages = [..._queuedImages];
+    final mergedDocuments = [..._queuedDocuments];
+    final mergedContext = _queuedMediaContext;
+    final mergedMessages = [..._queuedMessages];
+    final mergedAudio = _queuedAudioPath;
+    final singleReply = _queuedForceSingleReply;
+    _clearMessageQueue();
+    _loading = false;
+    await _send(
+      noUserBubble: true,
+      queuedText: mergedText,
+      images: mergedImages,
+      documents: mergedDocuments,
+      mediaContext: mergedContext,
+      audioPath: mergedAudio,
+      forceSingleReply: singleReply,
+      batchedMessages: mergedMessages,
+    );
   }
 
   Future<void> _markTurnFailed(
@@ -1810,7 +1831,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
           final type = msg['type']?.toString() ?? 'text';
           final path = msg['file_path']?.toString();
           if (path != null && path.isNotEmpty) {
-            if (type == 'image') {
+            if (type == 'image' || type == chatLivePhotoType) {
               images.add(path);
             } else if (type == 'document' ||
                 type == 'file' ||
@@ -1844,9 +1865,14 @@ class _ChatRoomPageState extends State<ChatRoomPage>
     required String text,
     required List<String> images,
     required List<String> documents,
+    required Set<String> liveImages,
   }) {
     final attachments = <Map<String, String>>[
-      for (final path in images) {'type': 'image', 'path': path},
+      for (final path in images)
+        {
+          'type': liveImages.contains(path) ? chatLivePhotoType : 'image',
+          'path': path,
+        },
       for (final path in documents)
         {'type': isVideoAttachment(path) ? 'video' : 'document', 'path': path},
     ];
@@ -1899,35 +1925,59 @@ class _ChatRoomPageState extends State<ChatRoomPage>
       _activeTurn = null;
       _setTypingState(true);
 
+      var handedOff = false;
       try {
-        // Both primary-model STT and dedicated STT must persist the same text
-        // that the reply and subsequent turns will read from chat history.
+        final hearing = await DBManager().getKV(hearingEnabledKey) != 'false';
         final savedTranscript = message['content']?.toString().trim() ?? '';
-        final transcript = savedTranscript.isNotEmpty
-            ? savedTranscript
+        final token = AICancellationToken();
+        final savedCues = hearing
+            ? AudioCues.fromStorage(message[audioCuesColumn])
+            : null;
+        final reuseRecognition =
+            savedTranscript.isNotEmpty || savedCues?.sound.isNotEmpty == true;
+        final result = reuseRecognition
+            ? AudioRecognition(savedTranscript, cues: savedCues)
             : await AIManager()
-                  .transcribeAudio(botId: botId, audioPath: audioPath)
-                  .timeout(const Duration(seconds: 50), onTimeout: () => null);
-        if (transcript == null || transcript.trim().isEmpty) {
+                  .recognizeAudio(
+                    botId: botId,
+                    audioPath: audioPath,
+                    cancellationToken: token,
+                  )
+                  .timeout(
+                    const Duration(seconds: 50),
+                    onTimeout: () {
+                      token.cancel();
+                      return null;
+                    },
+                  );
+        if (result == null) {
+          final model = hearing ? '听觉模型（需支持音频输入）' : 'STT 模型';
           await _markTurnFailed(
             [message],
-            errorLog: '语音转写失败或未配置可用的语音识别模型',
-            errorText: '语音未识别成功，请检查模型配置后重新发送',
+            errorLog: '语音识别失败或未配置可用的$model',
+            errorText: '语音未识别成功，请检查$model后重新发送',
             errorCode: 'stt_failed',
           );
           if (mounted) GlobalNotice.show('语音未识别成功，可长按语音重新发送');
           return;
         }
-        final recognizedText = transcript.trim();
-        await DBManager().updateMessageContent(
-          message['id'].toString(),
-          recognizedText,
-        );
+        final recognizedText = result.transcript;
+        final cues = result.cues?.encode();
+        if (!reuseRecognition) {
+          await DBManager().updateAudioRecognition(
+            message['id'].toString(),
+            result,
+          );
+        }
         message['content'] = recognizedText;
+        if (!reuseRecognition) message[audioCuesColumn] = cues;
         if (mounted) {
           setState(() {
             for (final row in _msgs) {
-              if (row['id'] == message['id']) row['content'] = recognizedText;
+              if (row['id'] == message['id']) {
+                row['content'] = recognizedText;
+                if (!reuseRecognition) row[audioCuesColumn] = cues;
+              }
             }
           });
         }
@@ -1936,11 +1986,13 @@ class _ChatRoomPageState extends State<ChatRoomPage>
         // Do not add a second user message or send the audio for another reading.
         await _send(
           queuedText: recognizedText,
+          mediaContext: result.cues?.modelContext,
           batchedMessages: [message],
           retryTarget: message,
           noUserBubble: true,
           forceSingleReply: true,
         );
+        handedOff = true;
       } catch (error, stack) {
         AppLogService.instance.add('STT', '语音处理失败：$error\n$stack');
         await _markTurnFailed(
@@ -1955,6 +2007,9 @@ class _ChatRoomPageState extends State<ChatRoomPage>
         // Closing an already released lease is safe and never clears another owner.
         _setTypingState(false);
         if (mounted) setState(() => _loading = false);
+        // Text or attachments entered while recognition was pending must
+        // still send if the hearing model rejected the recording.
+        if (!handedOff && _queued) await _sendQueuedMessages();
       }
     });
   }
@@ -2009,7 +2064,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
             setState(() => _msgs.add(m));
             _scrollDown();
           }
-          // A missing/failed STT setup simply leaves a playable audio message.
+          // Failed recognition leaves a playable audio message that can be retried.
           unawaited(_transcribeRecordedAudio(m, path));
         }
         return;
@@ -2100,7 +2155,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
       }
       // Files chosen from the picker follow the same presentation path as
       // recordings: the source audio is never rendered as a document bubble.
-      unawaited(_transcribeRecordedAudio(message, path));
+      await _transcribeRecordedAudio(message, path);
     } catch (e) {
       debugPrint('[audio] persist selected file failed: $e');
       if (mounted) GlobalNotice.show('发送音频失败', color: const Color(0xFFE74C3C));
@@ -2154,12 +2209,10 @@ class _ChatRoomPageState extends State<ChatRoomPage>
         final stagedImages = <String>[];
         final stagedDocuments = <String>[];
         for (final path in paths) {
-          final extension = path.split('.').last.toLowerCase();
-          const imageExtensions = {'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp'};
-          const audioExtensions = {'m4a', 'mp3', 'wav', 'aac', 'ogg', 'opus'};
-          if (imageExtensions.contains(extension)) {
+          if (isChatStillImage(path)) {
             stagedImages.add(path);
-          } else if (audioExtensions.contains(extension)) {
+          } else if (isChatAudioFile(path)) {
+            if (!mounted) return;
             await _sendPickedAudio(path);
           } else {
             stagedDocuments.add(path);
@@ -2448,10 +2501,10 @@ class _ChatRoomPageState extends State<ChatRoomPage>
     if (!mounted || bot == null) return;
     // These fields are also read from SQLite by the request paths.
     String curChat = bot['chat_model']?.toString().trim() ?? '';
-    String curStt = bot['stt_model']?.toString().trim() ?? '';
+    String curStt = audioRecognitionModelId(bot, hearing: false);
+    String? curHearing = bot[hearingModelColumn]?.toString().trim();
     String curVideo = bot['video_model']?.toString().trim() ?? '';
     String curTts = bot['tts_model']?.toString().trim() ?? '';
-    int curTok = bot['max_tokens'] as int? ?? 10000;
     String curBak = prefs.getString('backup_model_$botId') ?? '';
     String curVision = prefs.getString('vision_model_$botId') ?? '';
     String curImageGen = prefs.getString('image_gen_model_$botId') ?? '';
@@ -2537,7 +2590,28 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                 _mLabel('STT模型'),
                 _modelPicker(ctx, sttProviders, curStt, (v) async {
                   await saveBotSetting('stt_model', v, () => curStt = v);
-                }, includePrimaryStt: true),
+                }),
+                _mLabel('听觉模型'),
+                _modelPicker(
+                  ctx,
+                  providers,
+                  (curHearing?.isNotEmpty ?? false) ? curHearing! : curChat,
+                  (v) async {
+                    await saveBotSetting(
+                      hearingModelColumn,
+                      v,
+                      () => curHearing = v,
+                    );
+                  },
+                  allowClear: false,
+                ),
+                const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Text(
+                    '请选择支持音频输入的模型。默认与聊天模型相同，手动选择后独立保存。',
+                    style: TextStyle(fontFamily: 'TideFont', fontSize: 12),
+                  ),
+                ),
                 _mLabel('视频解析模型'),
                 _modelPicker(ctx, providers, curVideo, (v) async {
                   await saveBotSetting('video_model', v, () => curVideo = v);
@@ -2546,169 +2620,12 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                 _modelPicker(ctx, ttsProviders, curTts, (v) async {
                   await saveBotSetting('tts_model', v, () => curTts = v);
                 }),
-                _mLabel('最大上下文Token'),
-                _tokenField(ctx, curTok, (v) async {
-                  await saveBotSetting('max_tokens', v, () => curTok = v);
-                }),
                 const SizedBox(height: 12),
                 TideDialogs.glassButton('确定', onTap: () => Navigator.pop(ctx)),
               ],
             ),
           );
         },
-      ),
-    );
-  }
-
-  // token 选择字段，点击弹底部选择，选中后立即回调更新
-  Widget _tokenField(
-    BuildContext parentCtx,
-    int cur,
-    Future<void> Function(int) onPick,
-  ) {
-    Future<void> choose(int v) async {
-      await onPick(v);
-      if (mounted) setState(() {});
-    }
-
-    return TideTapGesture(
-      onTap: () {
-        final c = TextEditingController(text: cur.toString());
-        showTideSheet(
-          context: parentCtx,
-          height: 260,
-          child: ListView(
-            padding: EdgeInsets.zero,
-            children: [
-              const SizedBox(height: 10),
-              const Center(
-                child: Text(
-                  '最大上下文',
-                  style: TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                    fontFamily: 'TideFont',
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              ListTile(
-                title: const Text(
-                  '10,000 token',
-                  style: TextStyle(fontFamily: 'TideFont'),
-                ),
-                trailing: cur == 10000
-                    ? Icon(Icons.check, color: TideTheme.of(parentCtx).primary)
-                    : null,
-                onTap: () {
-                  Navigator.pop(parentCtx);
-                  choose(10000);
-                },
-              ).withTidePress,
-              ListTile(
-                title: const Text(
-                  '20,000 token',
-                  style: TextStyle(fontFamily: 'TideFont'),
-                ),
-                trailing: cur == 20000
-                    ? Icon(Icons.check, color: TideTheme.of(parentCtx).primary)
-                    : null,
-                onTap: () {
-                  Navigator.pop(parentCtx);
-                  choose(20000);
-                },
-              ).withTidePress,
-              ListTile(
-                title: const Text(
-                  '自定义...',
-                  style: TextStyle(fontFamily: 'TideFont'),
-                ),
-                onTap: () {
-                  Navigator.pop(parentCtx);
-                  TideDialogs.show(
-                    context: parentCtx,
-                    builder: (c2) => TideDialogSurface(
-                      backgroundColor: Colors.transparent,
-                      contentPadding: EdgeInsets.zero,
-                      content: TideDialogs.glassContent(
-                        context: c2,
-                        children: [
-                          const Text(
-                            '自定义Token',
-                            style: TextStyle(
-                              fontSize: 16,
-                              fontWeight: FontWeight.w700,
-                              fontFamily: 'TideFont',
-                            ),
-                          ),
-                          const SizedBox(height: 10),
-                          TextField(
-                            contextMenuBuilder: androidTextContextMenu,
-                            controller: c,
-                            keyboardType: TextInputType.number,
-                            decoration: const InputDecoration(
-                              hintText: '输入token数量',
-                              hintStyle: TextStyle(fontFamily: 'TideFont'),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.all(
-                                  Radius.circular(10),
-                                ),
-                                borderSide: BorderSide.none,
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.all(
-                                  Radius.circular(10),
-                                ),
-                                borderSide: BorderSide.none,
-                              ),
-                              focusedBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.all(
-                                  Radius.circular(10),
-                                ),
-                                borderSide: BorderSide.none,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TideDialogs.glassButton(
-                            '确定',
-                            onTap: () {
-                              final v = int.tryParse(c.text);
-                              if (v != null && v > 0) choose(v);
-                              Navigator.pop(c2);
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ).withTidePress,
-            ],
-          ),
-        );
-      },
-      child: Container(
-        height: 40,
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        margin: const EdgeInsets.only(bottom: 10),
-        decoration: BoxDecoration(
-          color: TideTheme.of(parentCtx).surfaceVariant,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Align(
-          alignment: Alignment.centerLeft,
-          child: Text(
-            cur >= 1000
-                ? '${cur.toString().replaceAllMapped(RegExp(r'(?=(\d{3})+(?!\d))'), (m) => ',')} token'
-                : '$cur token',
-            style: TextStyle(
-              fontSize: 14,
-              color: TideTheme.of(parentCtx).textStrong,
-              fontFamily: 'TideFont',
-            ),
-          ),
-        ),
       ),
     );
   }
@@ -2721,14 +2638,12 @@ class _ChatRoomPageState extends State<ChatRoomPage>
     Function(String) onPick, {
     bool includePrimaryVision = false,
     bool includePrimaryVideo = false,
-    bool includePrimaryStt = false,
+    bool allowClear = true,
   }) {
     final sel = providers.firstWhereOrNull((p) => p['id'] == cur);
     final String disp;
     if (cur == '__use_primary_vision__') {
       disp = includePrimaryVideo ? '使用主模型解析' : '使用主模型识图';
-    } else if (cur == '__use_primary_stt__') {
-      disp = '使用主模型识别';
     } else if (sel != null) {
       final name = sel['name']?.toString() ?? '未选择';
       final model = sel['model']?.toString().trim() ?? '';
@@ -2748,24 +2663,25 @@ class _ChatRoomPageState extends State<ChatRoomPage>
           height: 380,
           child: ListView(
             children: [
-              ListTile(
-                leading: const Icon(Icons.block_rounded),
-                title: const Text(
-                  '不选择',
-                  style: TextStyle(fontFamily: 'TideFont', fontSize: 14),
-                ),
-                subtitle: const Text(
-                  '清除当前模型配置',
-                  style: TextStyle(fontSize: 12, fontFamily: 'TideFont'),
-                ),
-                trailing: cur.isEmpty
-                    ? Icon(Icons.check, color: TideTheme.of(ctx).primary)
-                    : null,
-                onTap: () {
-                  onPick('');
-                  Navigator.pop(ctx);
-                },
-              ).withTidePress,
+              if (allowClear)
+                ListTile(
+                  leading: const Icon(Icons.block_rounded),
+                  title: const Text(
+                    '不选择',
+                    style: TextStyle(fontFamily: 'TideFont', fontSize: 14),
+                  ),
+                  subtitle: const Text(
+                    '清除当前模型配置',
+                    style: TextStyle(fontSize: 12, fontFamily: 'TideFont'),
+                  ),
+                  trailing: cur.isEmpty
+                      ? Icon(Icons.check, color: TideTheme.of(ctx).primary)
+                      : null,
+                  onTap: () {
+                    onPick('');
+                    Navigator.pop(ctx);
+                  },
+                ).withTidePress,
               if (includePrimaryVision || includePrimaryVideo)
                 ListTile(
                   leading: const Icon(Icons.visibility_rounded),
@@ -2781,21 +2697,6 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                       : null,
                   onTap: () {
                     onPick('__use_primary_vision__');
-                    Navigator.pop(ctx);
-                  },
-                ).withTidePress,
-              if (includePrimaryStt)
-                ListTile(
-                  leading: const Icon(Icons.mic_rounded),
-                  title: const Text(
-                    '使用主模型识别（需要主模型支持语音）',
-                    style: TextStyle(fontFamily: 'TideFont', fontSize: 14),
-                  ),
-                  trailing: cur == '__use_primary_stt__'
-                      ? Icon(Icons.check, color: TideTheme.of(ctx).primary)
-                      : null,
-                  onTap: () {
-                    onPick('__use_primary_stt__');
                     Navigator.pop(ctx);
                   },
                 ).withTidePress,
@@ -3888,7 +3789,8 @@ class _ChatRoomPageState extends State<ChatRoomPage>
 
     final bot = await DBManager().getBotById(botId);
     if (bot == null) return;
-    final hasStt = bot['stt_model']?.toString().trim().isNotEmpty ?? false;
+    final hearing = await DBManager().getKV(hearingEnabledKey) != 'false';
+    final hasStt = audioRecognitionModelId(bot, hearing: hearing).isNotEmpty;
     final hasTts = bot['tts_model']?.toString().trim().isNotEmpty ?? false;
 
     if (!mounted || !await AppPermissions.microphone(context) || !mounted) {
@@ -4036,6 +3938,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
         message['file_path']?.toString() ?? message['image']?.toString() ?? '';
     return path.isNotEmpty &&
         (type == 'image' ||
+            type == chatLivePhotoType ||
             type == 'video' ||
             (type == 'document' && isVideoAttachment(path)));
   }
@@ -4053,6 +3956,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
         ChatStackMedia(
           id: message['id'].toString(),
           path: message['file_path']?.toString() ?? message['image'].toString(),
+          isLivePhoto: message['type'] == chatLivePhotoType,
           isVideo:
               message['type'] == 'video' ||
               (message['type'] == 'document' &&
@@ -4064,7 +3968,9 @@ class _ChatRoomPageState extends State<ChatRoomPage>
       items: items,
       onExpand: () => setState(() => _expandedMediaGroups.add(group.groupId!)),
       onOpen: (index) {
-        if (items[index].isVideo) {
+        if (items[index].isLivePhoto) {
+          playChatMotionPhoto(context, items[index].path);
+        } else if (items[index].isVideo) {
           Navigator.of(context).push(
             MaterialPageRoute<void>(
               builder: (_) => ChatVideoPlayerPage(path: items[index].path),
@@ -4363,7 +4269,9 @@ class _ChatRoomPageState extends State<ChatRoomPage>
     final filePath = m['file_path']?.toString();
     final imagePath =
         m['image']?.toString() ??
-        ((m['type'] == 'image' || m['type'] == 'sticker') ? filePath : null);
+        (const {'image', 'sticker', chatLivePhotoType}.contains(type)
+            ? filePath
+            : null);
     final emojiAsset = m['type'] == 'emoji' ? filePath : null;
     final audioPath =
         m['audio']?.toString() ?? (m['type'] == 'audio' ? filePath : null);
@@ -4658,6 +4566,7 @@ class _ChatRoomPageState extends State<ChatRoomPage>
                                   ChatPhotoMessage(
                                     path: imagePath!,
                                     sticker: isSticker,
+                                    livePhoto: type == chatLivePhotoType,
                                     hasText:
                                         txt.isNotEmpty &&
                                         !separateTelegramPhotoText,
